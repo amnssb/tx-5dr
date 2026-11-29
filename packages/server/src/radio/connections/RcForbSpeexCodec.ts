@@ -88,6 +88,8 @@ async function getDecoder(): Promise<SpeexDecoder> {
  *   packet and returns 160 × frames samples, plus a truncation flag.
  * - Fallback (`@caitun/speex` only, until the vendored wasm lands): decodes
  *   the first frame of each packet — audio is degraded but the link stays up.
+ *   The first fallback is logged at warn level so silent degradation cannot
+ *   hide behind the diagnostics.
  *
  * Invalid packets are logged and reported as null rather than tearing down the
  * connection.
@@ -102,48 +104,15 @@ export interface PacketDecodeResult {
 
 const PACKET_MAX_SAMPLES = 800; // 5 × 160; real packets are ~5 frames.
 
-export async function decodeSpeexPacket(payload: Buffer): Promise<PacketDecodeResult | null> {
-  try {
-    const packetDecoder = await getPacketDecoder();
-    if (packetDecoder) {
-      const dataPtr = copyIntoWasmHeap(packetDecoder, payload);
-      try {
-        const count = packetDecoder.speex_js_decode_packet(
-          packetDecoder.decoderHandle,
-          dataPtr,
-          payload.length,
-          packetDecoder.outPacketPtr,
-          PACKET_MAX_SAMPLES,
-          packetDecoder.truncatedPtr,
-        );
-        const truncated = packetDecoder.HEAP32[packetDecoder.truncatedPtr >> 2] !== 0;
-        const samples = new Float32Array(count);
-        for (let i = 0; i < count; i++) {
-          samples[i] = packetDecoder.HEAP16[(packetDecoder.outPacketPtr >> 1) + i] / 32768;
-        }
-        return { samples, truncated, mode: 'packet' };
-      } finally {
-        packetDecoder._free(dataPtr);
-      }
-    }
-  } catch (error) {
-    logger.debug('Packet-level Speex decode failed', error);
-  }
-  // Fallback: single-frame decode until the vendored wasm lands.
-  try {
-    const decoder = await getDecoder();
-    return { samples: decoder.decode(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)), truncated: false, mode: 'single-frame-fallback' };
-  } catch (error) {
-    logger.debug(`Speex decode failed for a ${payload.length}B packet`, error);
-    return null;
-  }
-}
+let fallbackWarned = false;
 
 interface PacketModule {
   HEAP16: Int16Array;
   HEAP32: Int32Array;
   _malloc(size: number): number;
   _free(ptr: number): void;
+  _speex_js_decoder_create(sampleRate: number): number;
+  _speex_js_decoder_destroy(handle: number): void;
   speex_js_decode_packet(
     state: number,
     data: number,
@@ -152,22 +121,27 @@ interface PacketModule {
     maxSamples: number,
     truncated: number,
   ): number;
-  decoderHandle: number;
-  outPacketPtr: number;
-  truncatedPtr: number;
 }
 
-let cachedPacketModule: PacketModule | null = null;
-let cachedPacketModuleReady: Promise<PacketModule | null> | null = null;
+/** One decoder session per audio channel; owns wasm state and heap buffers. */
+export interface SpeexPacketDecoderSession {
+  decode(payload: Buffer): PacketDecodeResult | null;
+  destroy(): void;
+  /** Which decoder this session uses ('packet' = vendored wasm). */
+  mode: 'packet' | 'single-frame-fallback';
+}
+
+let cachedModule: PacketModule | null = null;
+let cachedModuleReady: Promise<PacketModule | null> | null = null;
 
 /**
- * Resolve the vendored wasm module and allocate the packet-decoder state.
+ * Resolve the vendored wasm module (module-level, stateless exports).
  * Returns null when the vendored wasm is not vendored yet — the fallback
  * single-frame path keeps the audio link alive in that case.
  */
-async function getPacketDecoder(): Promise<PacketModule | null> {
-  if (cachedPacketModule) return cachedPacketModule;
-  cachedPacketModuleReady ??= (async () => {
+async function getPacketModule(): Promise<PacketModule | null> {
+  if (cachedModule) return cachedModule;
+  cachedModuleReady ??= (async () => {
     try {
       // The vendored glue exports createSpeexModule with the same layout as
       // @caitun's; it lives next to the vendored wasm once the build lands.
@@ -184,56 +158,83 @@ async function getPacketDecoder(): Promise<PacketModule | null> {
             .catch((error: unknown) => logger.error('Vendored Speex wasm instantiation failed', error));
           return {};
         },
-      } as Parameters<SpeexModuleFactory>[0])) as unknown as Record<string, unknown> & {
-        HEAP16: Int16Array;
-        HEAP32: Int32Array;
-        _malloc(size: number): number;
-        _free(ptr: number): void;
-        _speex_js_decoder_create(sampleRate: number): number;
-        _speex_js_decoder_frame_size(handle: number): number;
-        _speex_js_decoder_destroy(handle: number): void;
-        _speex_js_decode_packet(
-          state: number,
-          data: number,
-          len: number,
-          out: number,
-          maxSamples: number,
-          truncated: number,
-        ): number;
-      };
-      const decoderHandle = mod._speex_js_decoder_create(RC_FORB_SAMPLE_RATE);
-      if (!decoderHandle) throw new Error('vendored Speex decoder init failed');
-      const outPacketPtr = mod._malloc(PACKET_MAX_SAMPLES * 2);
-      const truncatedPtr = mod._malloc(4);
-      const wrapped: PacketModule = {
-        HEAP16: mod.HEAP16,
-        HEAP32: mod.HEAP32,
-        _malloc: mod._malloc,
-        _free: mod._free,
-        speex_js_decode_packet: mod._speex_js_decode_packet,
-        decoderHandle,
-        outPacketPtr,
-        truncatedPtr,
-      };
-      logger.info(`Vendored Speex packet decoder ready (${RC_FORB_SAMPLE_RATE} Hz)`);
-      cachedPacketModule = wrapped;
-      return wrapped;
+      } as Parameters<SpeexModuleFactory>[0])) as unknown as PacketModule;
+      if (typeof mod.speex_js_decode_packet !== 'function') throw new Error('vendored wasm lacks the packet export');
+      logger.info(`Vendored Speex wasm ready (${RC_FORB_SAMPLE_RATE} Hz)`);
+      cachedModule = mod;
+      return mod;
     } catch (error) {
       logger.info('Vendored Speex wasm not available; using single-frame fallback');
       return null;
     }
   })();
-  return cachedPacketModuleReady;
+  return cachedModuleReady;
 }
 
-function copyIntoWasmHeap(module: PacketModule, payload: Buffer): number {
-  const ptr = module._malloc(payload.length);
-  module.HEAP16.set(new Int16Array(payload.buffer, payload.byteOffset, payload.length >> 1), ptr >> 1);
-  // Odd-length payloads lose their final byte in the Int16 view; Speex packets
-  // are byte streams, so copy bytes explicitly instead.
-  const heapU8 = new Uint8Array(module.HEAP16.buffer);
-  heapU8.set(payload, ptr);
-  return ptr;
+/**
+ * Create a per-channel decoder session. The wasm decoder handle is stateful
+ * (SpeexBits persistence), so each audio channel owns one session and must
+ * call `destroy()` when the channel closes. Falls back to the single-frame
+ * path when the vendored wasm is unavailable.
+ */
+export async function createSpeexPacketDecoder(): Promise<SpeexPacketDecoderSession> {
+  const mod = await getPacketModule();
+  if (mod) {
+    const handle = mod._speex_js_decoder_create(RC_FORB_SAMPLE_RATE);
+    if (!handle) throw new Error('vendored Speex decoder init failed');
+    const outPtr = mod._malloc(PACKET_MAX_SAMPLES * 2);
+    const truncatedPtr = mod._malloc(4);
+    logger.info(`Vendored Speex packet decoder session ready (${RC_FORB_SAMPLE_RATE} Hz)`);
+    return {
+      mode: 'packet',
+      decode(payload: Buffer): PacketDecodeResult | null {
+        const dataPtr = mod._malloc(payload.length);
+        try {
+          new Uint8Array(mod.HEAP16.buffer).set(payload, dataPtr);
+          const count = mod.speex_js_decode_packet(handle, dataPtr, payload.length, outPtr, PACKET_MAX_SAMPLES, truncatedPtr);
+          const truncated = mod.HEAP32[truncatedPtr >> 2] !== 0;
+          const samples = new Float32Array(count);
+          for (let i = 0; i < count; i++) samples[i] = mod.HEAP16[(outPtr >> 1) + i] / 32768;
+          return { samples, truncated, mode: 'packet' };
+        } catch (error) {
+          logger.debug(`Speex packet decode failed for a ${payload.length}B packet`, error);
+          return null;
+        } finally {
+          mod._free(dataPtr);
+        }
+      },
+      destroy(): void {
+        mod._speex_js_decoder_destroy(handle);
+        mod._free(outPtr);
+        mod._free(truncatedPtr);
+      },
+    };
+  }
+  // Fallback session: one @caitun decoder per session. SpeexBits state is
+  // per-channel, so a shared module-level instance would corrupt across
+  // overlapping sessions; each session owns its instance and closes it on
+  // destroy.
+  if (!fallbackWarned) {
+    fallbackWarned = true;
+    logger.warn('Vendored Speex wasm unavailable; decoding only the first frame of each packet (audio degraded)');
+  }
+  const factory = await getFactory();
+  let decoder = await SpeexDecoder.create({ sampleRate: RC_FORB_SAMPLE_RATE, moduleFactory: factory });
+  return {
+    mode: 'single-frame-fallback',
+    decode(payload: Buffer): PacketDecodeResult | null {
+      try {
+        return { samples: decoder.decode(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)), truncated: false, mode: 'single-frame-fallback' };
+      } catch (error) {
+        logger.debug(`Speex decode failed for a ${payload.length}B packet`, error);
+        return null;
+      }
+    },
+    destroy(): void {
+      decoder.close();
+      decoder = null as unknown as typeof decoder;
+    },
+  };
 }
 
 /** Encode one 8 kHz Float32 frame (P2 transmit audio; also used by tests). */
@@ -255,10 +256,6 @@ export function resetSpeexCodecForTests(): void {
   cachedDecoder?.close();
   cachedDecoder = null;
   cachedFactory = null;
-  if (cachedPacketModule) {
-    cachedPacketModule._free(cachedPacketModule.outPacketPtr);
-    cachedPacketModule._free(cachedPacketModule.truncatedPtr);
-  }
-  cachedPacketModule = null;
-  cachedPacketModuleReady = null;
+  cachedModule = null;
+  cachedModuleReady = null;
 }
