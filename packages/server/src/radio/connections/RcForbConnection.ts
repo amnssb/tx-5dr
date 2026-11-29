@@ -67,6 +67,14 @@ interface NumericRange {
   step?: number;
 }
 
+/**
+ * Host-owned transmit audio output. PTT is only allowed once an adapter
+ * reports ready, so a missing encoder can never key a bare carrier.
+ */
+export interface RcForbTxAudioAdapter {
+  isReady(): boolean;
+}
+
 export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> implements IRadioConnection {
   private config: RcForbConfig | null = null;
   private socket: Socket | null = null;
@@ -108,6 +116,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   private controlOff = 0;
   private lease: 'idle' | 'requesting' | 'granted' = 'idle';
   private releasing = false;
+  private txAudioAdapter: RcForbTxAudioAdapter | null = null;
   private grantWaiter: ((granted: boolean) => void) | null = null;
   private releaseWaiter: (() => void) | null = null;
   private loginWaiter: { resolve: (result: 'ok' | 'auth-failed') => void; timer: NodeJS.Timeout } | null = null;
@@ -189,6 +198,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   async disconnect(reason?: string): Promise<void> {
     this.closing = true;
     this.stopWatchdog();
+    this.txAudioAdapter = null;
     this.closeAudio();
     await this.closeSocket();
     this.setState(RadioConnectionState.DISCONNECTED);
@@ -345,6 +355,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
           controlOn: this.controlOn,
           controlOff: this.controlOff,
           lease: this.lease,
+          txAudioReady: this.isTxAudioReady(),
         },
       },
     };
@@ -353,6 +364,18 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   getCapabilityBindings(): RadioCapabilityBindings {
     this.capabilities ??= createRcForbCapabilityBindings(this);
     return this.capabilities;
+  }
+
+  /**
+   * Register the Host-owned transmit audio output. Until an adapter reports
+   * ready, `setPTT(true)` fails closed with `rcforbMissingAudioDevice`.
+   */
+  setTxAudioAdapter(adapter: RcForbTxAudioAdapter | null): void {
+    this.txAudioAdapter = adapter;
+  }
+
+  isTxAudioReady(): boolean {
+    return this.txAudioAdapter?.isReady() === true;
   }
 
   // ---------------------------------------------------------------------
@@ -473,6 +496,14 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   }
 
   private async keyUp(): Promise<void> {
+    if (!this.isTxAudioReady()) {
+      throw new RadioError({
+        code: RadioErrorCode.PTT_ACTIVATION_FAILED,
+        message: 'RCForb transmit audio output is not available',
+        userMessageKey: 'radio:error.rcforbMissingAudioDevice',
+        context: { txAudioNotReady: true },
+      });
+    }
     if (!this.audio?.isConnected()) {
       throw new RadioError({
         code: RadioErrorCode.PTT_ACTIVATION_FAILED,
@@ -601,6 +632,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
 
   private teardown(): void {
     this.stopWatchdog();
+    this.txAudioAdapter = null;
     this.closeAudio();
     const socket = this.socket;
     this.socket = null;

@@ -204,6 +204,10 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<voi
   }
 }
 
+function readyTxAdapter() {
+  return { isReady: () => true };
+}
+
 async function connect(options: {
   user?: string;
   password?: string;
@@ -298,6 +302,7 @@ describe('RcForbConnection', () => {
 
   it('grants transmit only after the audio control frame and releases on request', async () => {
     const { connection } = await connect();
+    connection.setTxAudioAdapter(readyTxAdapter());
     await expect(connection.getPTT()).resolves.toBe(false);
     await connection.setPTT(true);
     await expect(connection.getPTT()).resolves.toBe(true);
@@ -312,6 +317,7 @@ describe('RcForbConnection', () => {
 
   it('fails closed when the audio channel is unavailable', async () => {
     const { connection } = await connect({ withAudio: false });
+    connection.setTxAudioAdapter(readyTxAdapter());
     await expect(connection.setPTT(true)).rejects.toMatchObject({
       code: RadioErrorCode.PTT_ACTIVATION_FAILED,
     });
@@ -319,8 +325,34 @@ describe('RcForbConnection', () => {
     expect(connection.isCriticalOperationActive()).toBe(false);
   });
 
+  it('rejects PTT until a transmit audio adapter is registered', async () => {
+    const { connection } = await connect();
+    await expect(connection.setPTT(true)).rejects.toMatchObject({
+      code: RadioErrorCode.PTT_ACTIVATION_FAILED,
+      userMessageKey: 'radio:error.rcforbMissingAudioDevice',
+    });
+    await expect(connection.getPTT()).resolves.toBe(false);
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { txAudioReady: boolean };
+    expect(audio.txAudioReady).toBe(false);
+  });
+
+  it('allows PTT after a ready adapter is registered and returns to fail-closed when cleared', async () => {
+    const { connection } = await connect();
+    connection.setTxAudioAdapter(readyTxAdapter());
+    await connection.setPTT(true);
+    await expect(connection.getPTT()).resolves.toBe(true);
+    await connection.setPTT(false);
+    connection.setTxAudioAdapter(null);
+    await expect(connection.setPTT(true)).rejects.toMatchObject({
+      code: RadioErrorCode.PTT_ACTIVATION_FAILED,
+    });
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { txAudioReady: boolean };
+    expect(audio.txAudioReady).toBe(false);
+  });
+
   it('reports a remote revocation while transmitting', async () => {
     const { connection, server } = await connect();
+    connection.setTxAudioAdapter(readyTxAdapter());
     const errors: Array<{ code?: string }> = [];
     connection.on('error', (error) => errors.push(error as { code?: string }));
     await connection.setPTT(true);

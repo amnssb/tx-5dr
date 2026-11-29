@@ -3327,6 +3327,16 @@ export class PhysicalRadioManager extends EventEmitter<PhysicalRadioManagerEvent
       logger.warn('ICOM command rejected; retaining live connection', { error: error.message });
       return;
     }
+    // Transmit-level failures do not make the connection unhealthy; a reconnect
+    // would not make a missing TX audio path or a denied key-up succeed.
+    if (error instanceof RadioError && (
+      error.code === RadioErrorCode.PTT_ACTIVATION_FAILED
+      || error.code === RadioErrorCode.TX_NOT_PERMITTED
+      || error.code === RadioErrorCode.TX_INTERRUPTED
+    )) {
+      logger.warn(`Transmit-level failure kept off the connection health path: ${error.message}`);
+      return;
+    }
 
     if (this.shouldSuppressSessionCancellationError(error)) {
       logger.debug(`Suppressing stale session health error: ${error.message}`);

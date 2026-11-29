@@ -162,6 +162,20 @@ describe('PhysicalRadioManager', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it('keeps transmit-level failures off the connection health path', () => {
+    for (const code of [
+      RadioErrorCode.PTT_ACTIVATION_FAILED,
+      RadioErrorCode.TX_NOT_PERMITTED,
+      RadioErrorCode.TX_INTERRUPTED,
+    ]) {
+      asTestManager(manager).handleConnectionError(new RadioError({ code, message: `transmit ${code}` }));
+    }
+    expect(send).not.toHaveBeenCalledWith({
+      type: 'HEALTH_CHECK_FAILED',
+      error: expect.any(Error),
+    });
+  });
+
   it('publishes operating-state snapshots with monotonic revisions for one CAT session', () => {
     asTestManager(manager).connectionGeneration = 4;
     const snapshots: Array<{ frequency: number; metadata: Record<string, unknown> }> = [];

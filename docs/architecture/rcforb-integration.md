@@ -71,6 +71,13 @@ and never start a transmission.
   emitted.
 - Without a connected audio channel there is no lease source, so transmit fails
   closed with `radio:error.rcforbMissingAudioDevice`.
+- Transmit also requires a ready TX audio output. `setTxAudioAdapter()` is set by
+  the Host once an RCForb transmit adapter exists (P2); until then `setPTT(true)`
+  fails closed for the same reason, so a key-up can never produce a bare carrier.
+  `getConnectionInfo().diagnostics.audio.txAudioReady` exposes the state.
+- Transmit-level failures (`PTT_ACTIVATION_FAILED`, `TX_NOT_PERMITTED`,
+  `TX_INTERRUPTED`) are kept off the connection-health path in
+  `PhysicalRadioManager`, so a refused key-up does not trigger a reconnect.
 - `isCriticalOperationActive()` is true while a request or grant is active.
 
 The audio channel also carries the session id (64-byte frame, `guest,` or
