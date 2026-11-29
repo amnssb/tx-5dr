@@ -46,7 +46,7 @@ class FakeV7Server {
   private server: Server | null = null;
   private audioServer: Server | null = null;
   private readonly sockets = new Set<Socket>();
-  private readonly audioSockets = new Set<Socket>();
+  readonly audioSockets = new Set<Socket>();
   private buffers = new Map<Socket, string>();
   private audioBuffers = new Map<Socket, Buffer>();
   readonly received: string[] = [];

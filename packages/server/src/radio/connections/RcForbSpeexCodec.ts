@@ -75,16 +75,28 @@ async function getDecoder(): Promise<SpeexDecoder> {
 }
 
 /**
- * Decode one Speex frame into Float32 samples at 8 kHz.
- * Invalid frames are logged and reported as null rather than tearing down the
- * connection: RCForb servers interleave control payloads in the audio stream.
+ * Decode one audio packet into Float32 samples at 8 kHz.
+ *
+ * Known limitation (verified by probe): `@caitun/speex`'s `decode()` has no
+ * self-delimiting frame reader — a multi-frame packet (a real 188B packet
+ * carries ~5 frames) decodes its first frame on the first call and stale bits
+ * on later calls, because the wasm export does not report consumed bytes and
+ * Speex NB frames carry no length header. Decoding therefore requires packets
+ * that contain exactly one frame, or a binding that returns the consumed byte
+ * count.
+ *
+ * Current behavior: decode the packet as a single frame (works for the
+ * 38B-per-frame reference stream, corr 1.0000 at lag 0) and emit it as one
+ * 160-sample `audioFrame`. For real multi-frame packets the audio will sound
+ * degraded until a better binding or a wasm patch lands. Invalid packets are
+ * logged and reported as null rather than tearing down the connection.
  */
 export async function decodeSpeexFrame(payload: Buffer): Promise<Float32Array | null> {
   try {
     const decoder = await getDecoder();
     return decoder.decode(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength));
   } catch (error) {
-    logger.debug(`Speex decode failed for a ${payload.length}B frame`, error);
+    logger.debug(`Speex decode failed for a ${payload.length}B packet`, error);
     return null;
   }
 }
