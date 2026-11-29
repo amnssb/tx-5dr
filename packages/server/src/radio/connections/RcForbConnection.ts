@@ -38,7 +38,7 @@ import { buildLevelMeterReading } from './meterUtils.js';
 import { createRcForbCapabilityBindings } from '../capabilities/rcforb-bindings.js';
 import type { RadioCapabilityBindings } from '../capabilities/types.js';
 import { RcForbAudioChannel } from './RcForbAudioChannel.js';
-import { decodeSpeexFrame, RC_FORB_AUDIO_SAMPLE_RATE } from './RcForbSpeexCodec.js';
+import { decodeSpeexPacket, RC_FORB_AUDIO_SAMPLE_RATE } from './RcForbSpeexCodec.js';
 
 const logger = createLogger('RcForbConnection');
 
@@ -112,6 +112,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   private audio: RcForbAudioChannel | null = null;
   private audioSessionMatched = false;
   private audioFrames = 0;
+  private truncatedPackets = 0;
   private audioBytes = 0;
   private controlOn = 0;
   private controlOff = 0;
@@ -357,6 +358,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
           controlOff: this.controlOff,
           lease: this.lease,
           txAudioReady: this.isTxAudioReady(),
+          truncatedPackets: this.truncatedPackets,
         },
       },
     };
@@ -494,9 +496,10 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   private handleAudioFrame(payload: Buffer): void {
     this.audioFrames += 1;
     this.audioBytes += payload.length;
-    void decodeSpeexFrame(payload).then((samples) => {
-      if (!samples) return;
-      this.emit('audioFrame', samples, { sampleRate: RC_FORB_AUDIO_SAMPLE_RATE, channels: 1 });
+    void decodeSpeexPacket(payload).then((result) => {
+      if (!result) return;
+      if (result.truncated) this.truncatedPackets += 1;
+      this.emit('audioFrame', result.samples, { sampleRate: RC_FORB_AUDIO_SAMPLE_RATE, channels: 1 });
     });
   }
 
