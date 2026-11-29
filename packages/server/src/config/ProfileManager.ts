@@ -88,6 +88,23 @@ export class ProfileManager {
       }
     }
 
+    // ConfigManager shallow-merges `radio`, so a blank RCForb password would
+    // replace the stored one. A blank field means "keep the saved credential".
+    if (
+      updates.radio?.type === 'rcforb'
+      && existingProfile?.radio.rcforb?.password
+      && !updates.radio.rcforb?.password
+    ) {
+      updates.radio = {
+        ...updates.radio,
+        rcforb: {
+          ...existingProfile.radio.rcforb,
+          ...updates.radio.rcforb,
+          password: existingProfile.radio.rcforb.password,
+        },
+      };
+    }
+
     if (updates.audio) {
       const audioUpdates = { ...updates.audio };
       if (Object.prototype.hasOwnProperty.call(audioUpdates, 'inputDeviceName')

@@ -314,6 +314,13 @@
     "tciTitle": "TCI / SunSDR 电台",
     "tciDesc": "通过自动识别方言的 TCI WebSocket 连接 ExpertSDR、Thetis 或 AetherSDR。",
     "modeTci": "TCI / SunSDR",
+    "modeRcforb": "RCForb",
+    "rcforbTitle": "RCForb 远程电台",
+    "rcforbDesc": "通过 RCForb (RemoteHams) 协议连接远程电台服务。",
+    "rcforbAudioPort": "音频端口",
+    "rcforbProtocol": "协议",
+    "rcforbHint": "音频与 PTT 走远端 RCForb 通道，不使用本地声卡作为电台音频。",
+    "passwordStoredPlaceholder": "已保存；留空保持不变",
     "tciReceiver": "接收机",
     "tciTrx": "发射机",
     "tciVfo": "VFO",
@@ -418,7 +425,9 @@
     "icomWlan": "ICOM WLAN",
     "icomWlanDesc": "通过 Wi-Fi 连接 ICOM 电台",
     "tci": "TCI / SunSDR",
-    "tciDesc": "ExpertSDR / SunSDR TCI WebSocket"
+    "tciDesc": "ExpertSDR / SunSDR TCI WebSocket",
+    "rcforb": "RCForb 远程电台",
+    "rcforbDesc": "连接 RCForb (RemoteHams) 远程电台服务"
   },
   "common": {
     "error": "错误",
