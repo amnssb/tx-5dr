@@ -306,6 +306,20 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@caitun/speex@npm:1.0.0":
+  version: 1.0.0
+  resolution: "@caitun/speex@npm:1.0.0"
+  checksum: 10c0/00c756bbec3fadd7c42baf96be688227971224247946651aacea9d12aef43cf8291a3158dafb640b2723fb0e761d2cad83421d9b9df60ef58cae964d27b387c8
+  languageName: node
+  linkType: hard
+
+"@caitun/speex@patch:@caitun/speex@npm%3A1.0.0#~/.yarn/patches/@caitun-speex-npm-1.0.0-285ac715aa.patch":
+  version: 1.0.0
+  resolution: "@caitun/speex@patch:@caitun/speex@npm%3A1.0.0#~/.yarn/patches/@caitun-speex-npm-1.0.0-285ac715aa.patch::version=1.0.0&hash=77a762"
+  checksum: 10c0/78a2849b0606ad6779e12f13dd4da5a608239680856aafc7ff9b4400f5fc88544f7cded24dc86760bab187d34e759bf2af6a06717a4adfdd4f6ffcd1d4a5fc3b
+  languageName: node
+  linkType: hard
+
 "@casl/ability@npm:^6.8.0":
   version: 6.8.0
   resolution: "@casl/ability@npm:6.8.0"
@@ -5930,6 +5944,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@tx5dr/server@workspace:packages/server"
   dependencies:
+    "@caitun/speex": "patch:@caitun/speex@npm%3A1.0.0#~/.yarn/patches/@caitun-speex-npm-1.0.0-285ac715aa.patch"
     "@casl/ability": "npm:^6.8.0"
     "@fastify/cors": "npm:^11.0.1"
     "@fastify/jwt": "npm:^10.0.0"

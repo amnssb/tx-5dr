@@ -84,10 +84,18 @@ The audio channel also carries the session id (64-byte frame, `guest,` or
 `<user>,<md5>`). It is sent once on connect, resent once if the server echoes a
 different value, and never logged.
 
-RX audio frames are received and counted (frames, bytes, min/max in diagnostics)
-but are not decoded yet: V7 uses Speex at 8 kHz and TX-5DR's audio contract
-expects Float32 PCM. Wiring a decoder is a separate dependency decision; until
-then no `audioFrame` events are emitted for RCForb.
+RX audio frames are decoded with `@caitun/speex` (MIT, wasm) into canonical
+8 kHz mono Float32 samples and emitted as `audioFrame`. Invalid frames are
+logged and dropped, not connection failures: RCForb servers interleave
+non-audio payloads in the audio stream. The wasm binary is loaded from the
+installed package at runtime; its sha256 is recorded in the P1.6 notes. Frames
+are also counted (frames, bytes) in diagnostics.
+
+Compatibility caveat: the decode path is proven by a self-consistent
+encode/decode round trip against this same wasm build. Real RCForb Speex
+frames must be captured from a live server before the receive path is declared
+production-complete; the golden frame in the tests only pins the decoder, not
+the remote protocol.
 
 ## Permissions
 

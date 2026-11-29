@@ -86,6 +86,14 @@ class FakeV7Server {
     }
   }
 
+  sendAudioFrame(payload: number, body: Buffer): void {
+    const frame = Buffer.alloc(10 + body.length);
+    frame.writeInt32LE(body.length, 0);
+    frame[4] = 1;
+    body.copy(frame, 10);
+    for (const socket of this.audioSockets) socket.write(frame);
+  }
+
   private onAudioData(socket: Socket, chunk: Buffer): void {
     let buffer = Buffer.concat([this.audioBuffers.get(socket) ?? Buffer.alloc(0), chunk]);
     while (buffer.length >= 4) {
@@ -374,6 +382,19 @@ describe('RcForbConnection', () => {
     const audio = connection.getConnectionInfo().diagnostics?.audio as { bytes: number; sessionMatched: boolean };
     expect(audio.bytes).toBe(10 * 188);
     expect(audio.sessionMatched).toBe(true);
+  });
+
+  it('decodes received audio frames and emits canonical 8 kHz PCM', async () => {
+    const { connection, server } = await connect({ user: 'test', password: 'secret' });
+    const frames: Array<{ samples: Float32Array; meta?: { sampleRate?: number } }> = [];
+    connection.on('audioFrame', (samples, meta) => frames.push({ samples, meta }));
+    // Real Speex NB frame produced by @caitun/speex encoder (440 Hz tone at 0.5).
+    server.sendAudioFrame(0x28, Buffer.from('28549822d700007fffffffffff817ddccfa4a0e87a809e8330e4ae2e3304eba430ef0a5faaa7', 'hex'));
+    await waitFor(() => frames.length > 0, 2000);
+    expect(frames[0].samples.length).toBe(160);
+    expect(frames[0].meta?.sampleRate).toBe(8000);
+    const peak = Math.max(...frames[0].samples.map(Math.abs));
+    expect(peak).toBeGreaterThan(0.2);
   });
 
   it('maps the conservative capability set onto declared V7 keys', async () => {

@@ -38,6 +38,7 @@ import { buildLevelMeterReading } from './meterUtils.js';
 import { createRcForbCapabilityBindings } from '../capabilities/rcforb-bindings.js';
 import type { RadioCapabilityBindings } from '../capabilities/types.js';
 import { RcForbAudioChannel } from './RcForbAudioChannel.js';
+import { decodeSpeexFrame, RC_FORB_AUDIO_SAMPLE_RATE } from './RcForbSpeexCodec.js';
 
 const logger = createLogger('RcForbConnection');
 
@@ -489,10 +490,14 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
     }
   }
 
+  // eslint-disable-next-line @typescript-eslint/no-misused-promises -- fire-and-forget decode; failures are logged inside the codec
   private handleAudioFrame(payload: Buffer): void {
-    // Speex decoding is not wired yet; frames are counted for diagnostics only.
     this.audioFrames += 1;
     this.audioBytes += payload.length;
+    void decodeSpeexFrame(payload).then((samples) => {
+      if (!samples) return;
+      this.emit('audioFrame', samples, { sampleRate: RC_FORB_AUDIO_SAMPLE_RATE, channels: 1 });
+    });
   }
 
   private async keyUp(): Promise<void> {
