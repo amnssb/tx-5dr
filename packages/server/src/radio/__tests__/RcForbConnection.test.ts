@@ -165,6 +165,12 @@ describe('RcForbConnection', () => {
     const { connection, server } = await connect({ user: 'test', password: 'secret' });
     const loginLine = server.received.find((line) => line.startsWith('login '));
     expect(loginLine).toMatch(/^login test [0-9a-f]{32}$/);
+    // `slots` follows `user_in` on the wire, and login completes on `user_in`;
+    // wait for the second line instead of assuming it was already parsed.
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (connection.getConnectionInfo().diagnostics?.slots === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     expect(connection.getConnectionInfo().diagnostics).toMatchObject({ roles: '(A) test', slots: 0 });
   });
 
