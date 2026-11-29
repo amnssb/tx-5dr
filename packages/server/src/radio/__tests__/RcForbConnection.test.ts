@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer, type Server, type Socket } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RcForbConnection } from '../connections/RcForbConnection.js';
@@ -382,6 +384,35 @@ describe('RcForbConnection', () => {
     const audio = connection.getConnectionInfo().diagnostics?.audio as { bytes: number; sessionMatched: boolean };
     expect(audio.bytes).toBe(10 * 188);
     expect(audio.sessionMatched).toBe(true);
+  });
+
+  it('parses a captured frame stream with real-payload, reserved and null records', async () => {
+    // Fixture recorded from a real RCForb Server 0.7.7970 with the Dummy driver
+    // (`--audio-dump`): [u32 record length][record]. Each record is a raw 4524
+    // frame: [i32 LE length][type byte][5 reserved][payload]. The dummy payload
+    // is not real Speex; only frame splitting and type classification matter.
+    const fixture = readFileSync(join(__dirname, 'fixtures', 'rcforb-v7-audio-parsing.bin'));
+    const { connection, server } = await connect({ user: 'test', password: 'secret' });
+    let offset = 0;
+    let records = 0;
+    while (offset < fixture.length) {
+      const recordLength = fixture.readUInt32LE(offset);
+      offset += 4;
+      for (const socket of server.audioSockets) socket.write(fixture.subarray(offset, offset + recordLength));
+      offset += recordLength;
+      records += 1;
+    }
+    expect(records).toBe(3);
+    // Only the 188B record counts: the parser classifies 1..18 as control,
+    // 20..2047 as audio, and resyncs byte-by-byte on other lengths — the real
+    // client drops the reserved length 19 and swallows the following bytes the
+    // same way. The assertion pins that documented behavior.
+    await waitFor(() => {
+      const audio = connection.getConnectionInfo().diagnostics?.audio as { frames: number } | undefined;
+      return audio?.frames === 1;
+    }, 2000);
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { bytes: number };
+    expect(audio.bytes).toBe(188);
   });
 
   it('decodes received audio frames and emits canonical 8 kHz PCM', async () => {
