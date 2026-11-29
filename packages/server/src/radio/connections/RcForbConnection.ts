@@ -1,0 +1,841 @@
+/**
+ * RcForbConnection - RCForb（RemoteHams）V7 连接（P0）
+ *
+ * 远端 RCForb Server 提供 TCP 行文本控制（默认 4525）与 TCP 帧音频（默认 4524）。
+ * P0 只负责连通性与控制：状态缓存、登录、频率/模式读写、能力声明、S 表；
+ * 发射（PTT 租约 + TX 音频）留到 P1/P2，本节一律失败关闭。
+ *
+ * 协议要点（来自真实服务端实测）：
+ * - 发送行以 `\n` 结尾；状态行以 `post::` / `radio::` / `server::` 前缀下发。
+ * - `get id` → 服务端标识；`set protocol rcs` → 状态行，最后 `post::state-posted`。
+ * - 登录 `login <user> <md5>`；密码错误回 `post::auth::...`，连接保持 guest。
+ * - 频率/模式写入以状态回显确认，没有独立 ACK。
+ * - 无频谱、无 0x03/0x06；PTT 的租约在音频通道控制帧上（P1 实现）。
+ */
+
+import { EventEmitter } from 'eventemitter3';
+import { connect as createSocket, type Socket } from 'node:net';
+import { createHash } from 'node:crypto';
+import type { MeterCapabilities, RcForbConfig } from '@tx5dr/contracts';
+import {
+  type ApplyOperatingStateRequest,
+  type ApplyOperatingStateResult,
+  type IRadioConnection,
+  type IRadioConnectionEvents,
+  type MeterData,
+  type RadioConnectOptions,
+  type RadioConnectionConfig,
+  RadioConnectionState,
+  RadioConnectionType,
+  type RadioModeBandwidth,
+  type RadioModeInfo,
+  type RadioModeReadBandwidth,
+  type SetRadioModeOptions,
+} from './IRadioConnection.js';
+import { RadioError, RadioErrorCode, RadioErrorSeverity } from '../../utils/errors/RadioError.js';
+import { createLogger } from '../../utils/logger.js';
+import { buildLevelMeterReading } from './meterUtils.js';
+import { createRcForbCapabilityBindings } from '../capabilities/rcforb-bindings.js';
+import type { RadioCapabilityBindings } from '../capabilities/types.js';
+
+const logger = createLogger('RcForbConnection');
+
+const CONNECT_TIMEOUT_MS = 6_000;
+const READY_TIMEOUT_MS = 6_000;
+const LOGIN_TIMEOUT_MS = 3_000;
+const ECHO_TIMEOUT_MS = 2_500;
+const IDLE_TIMEOUT_MS = 15_000;
+const MAX_LINE_BUFFER = 256 * 1024;
+
+const DEFAULT_V7_MODES = ['AM', 'FM', 'USB', 'LSB', 'CW', 'PKT', 'RTTY'];
+
+type KeyKind = 'button' | 'dropdown' | 'slider' | 'list' | 'range' | 'status' | 'message' | 'meter';
+
+interface Waiter {
+  test: () => boolean;
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface NumericRange {
+  min: number;
+  max: number;
+  step?: number;
+}
+
+export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> implements IRadioConnection {
+  private config: RcForbConfig | null = null;
+  private socket: Socket | null = null;
+  private state = RadioConnectionState.DISCONNECTED;
+  private lineBuffer = '';
+  private lastRxAt = 0;
+  private closing = false;
+  private watchdog: NodeJS.Timeout | null = null;
+
+  private frequency = 0;
+  private frequencyB = 0;
+  private modeValue = '';
+  private filterValue = '';
+  private serverId = '';
+  private serverVersion = '';
+  private radioName = '';
+  private roles = '';
+  private slots: number | null = null;
+  private modesDiscovered = false;
+  private authError: string | null = null;
+
+  private readonly values = new Map<string, string>();
+  private readonly declarations = new Map<string, string[]>();
+  private readonly options = new Map<string, string[]>();
+  private readonly ranges = new Map<string, string[]>();
+
+  private readonly waiters = new Set<Waiter>();
+  private readonly stateListeners = new Set<() => void>();
+
+  private readyResolve: (() => void) | null = null;
+  private sawAnyState = false;
+  private sawStatePosted = false;
+  private loginWaiter: { resolve: (result: 'ok' | 'auth-failed') => void; timer: NodeJS.Timeout } | null = null;
+  private capabilities: RadioCapabilityBindings | null = null;
+
+  getType(): RadioConnectionType {
+    return RadioConnectionType.RCFORB;
+  }
+
+  getState(): RadioConnectionState {
+    return this.state;
+  }
+
+  isHealthy(): boolean {
+    return this.state === RadioConnectionState.CONNECTED;
+  }
+
+  async connect(config: RadioConnectionConfig, options?: RadioConnectOptions): Promise<void> {
+    if (options?.mode === 'control-only') {
+      throw new RadioError({
+        code: RadioErrorCode.INVALID_OPERATION,
+        message: 'RCForb does not support control-only sessions',
+        userMessage: 'RCForb does not support control-only sessions',
+      });
+    }
+    const cfg = config.rcforb;
+    if (!cfg) {
+      throw new RadioError({
+        code: RadioErrorCode.MISSING_CONFIG,
+        message: 'Missing rcforb configuration',
+        userMessage: 'Missing RCForb configuration',
+      });
+    }
+
+    this.config = cfg;
+    this.closing = false;
+    this.setState(RadioConnectionState.CONNECTING);
+
+    try {
+      await this.openSocket(cfg.host, cfg.port);
+      this.lastRxAt = Date.now();
+      this.socket!.on('data', (chunk: Buffer) => this.onData(chunk));
+      this.socket!.on('close', () => this.onSocketClosed());
+      this.socket!.on('error', (error: Error) => this.onSocketError(error));
+
+      this.sendLine('get id');
+      this.sendLine('set protocol rcs');
+
+      await this.awaitReady();
+      this.assertSocketAlive();
+      if (cfg.user && cfg.password) {
+        await this.login(cfg.user, cfg.password);
+      }
+      this.assertSocketAlive();
+
+      this.startWatchdog();
+      this.setState(RadioConnectionState.CONNECTED);
+      this.emit('connected');
+      logger.info(
+        `Connected to RCForb ${cfg.host}:${cfg.port} ` +
+        `(id=${this.serverId || 'unknown'}, versions=${this.serverVersion || 'unknown'}, guest=${!cfg.user})`,
+      );
+    } catch (error) {
+      this.closing = true;
+      this.teardown();
+      this.setState(RadioConnectionState.ERROR);
+      const radioError = error instanceof RadioError ? error : new RadioError({
+        code: RadioErrorCode.CONNECTION_FAILED,
+        message: error instanceof Error ? error.message : String(error),
+        cause: error,
+      });
+      this.emit('error', radioError);
+      throw radioError;
+    }
+  }
+
+  async disconnect(reason?: string): Promise<void> {
+    this.closing = true;
+    this.stopWatchdog();
+    await this.closeSocket();
+    this.setState(RadioConnectionState.DISCONNECTED);
+    this.emit('disconnected', reason);
+  }
+
+  isCriticalOperationActive(): boolean {
+    return false;
+  }
+
+  async setFrequency(frequency: number): Promise<void> {
+    this.assertConnected();
+    this.sendLine(`post::frequency::${Math.round(frequency)}`);
+    await this.waitUntil(() => this.frequency === Math.round(frequency), ECHO_TIMEOUT_MS, 'frequency');
+  }
+
+  async getFrequency(): Promise<number> {
+    return this.frequency;
+  }
+
+  async setPTT(_enabled: boolean): Promise<void> {
+    throw new RadioError({
+      code: RadioErrorCode.PTT_ACTIVATION_FAILED,
+      message: 'RCForb V7 transmit is not enabled in this phase',
+      userMessage: 'RCForb transmit is not enabled yet',
+      severity: RadioErrorSeverity.ERROR,
+    });
+  }
+
+  async getPTT(): Promise<boolean> {
+    return false;
+  }
+
+  supportsRadioTune(): boolean {
+    return false;
+  }
+
+  async setMode(mode: string, bandwidth?: RadioModeBandwidth, _options?: SetRadioModeOptions): Promise<void> {
+    this.assertConnected();
+    this.sendLine(`post::dropdown::Mode::${mode}`);
+    await this.waitUntil(() => this.modeValue === mode, ECHO_TIMEOUT_MS, 'mode');
+    await this.applyBandwidth(bandwidth);
+  }
+
+  private async applyBandwidth(bandwidth: RadioModeBandwidth | undefined): Promise<void> {
+    if (bandwidth === undefined || bandwidth === 'nochange') return;
+    if (typeof bandwidth !== 'string') {
+      // V7 的滤波器是驱动标签，不能用 Hz 数值或 narrow/wide 表达。
+      logger.debug(`Ignoring non-label bandwidth ${String(bandwidth)} for RCForb`);
+      return;
+    }
+    const options = this.getOptions('Filter');
+    if (options && options.length > 0 && !options.includes(bandwidth)) {
+      logger.debug(`Ignoring bandwidth '${bandwidth}' not declared by the server`);
+      return;
+    }
+    this.assertConnected();
+    this.sendLine(`post::dropdown::Filter::${bandwidth}`);
+    await this.waitUntil(() => this.filterValue === bandwidth, ECHO_TIMEOUT_MS, 'filter');
+  }
+
+  async applyOperatingState(request: ApplyOperatingStateRequest): Promise<ApplyOperatingStateResult> {
+    const result: ApplyOperatingStateResult = { frequencyApplied: false, modeApplied: false };
+    if (request.frequency !== undefined) {
+      await this.setFrequency(request.frequency);
+      result.frequencyApplied = true;
+      result.frequencyConfirmed = true;
+      result.observedFrequency = this.frequency;
+    }
+    if (request.mode) {
+      try {
+        await this.setMode(request.mode, request.bandwidth, request.options);
+        result.modeApplied = true;
+        result.modeConfirmed = true;
+        result.observedMode = this.modeValue;
+      } catch (error) {
+        result.modeError = error instanceof Error ? error : new Error(String(error));
+        if (!request.tolerateModeFailure) throw error;
+      }
+    }
+    return result;
+  }
+
+  async getMode(): Promise<RadioModeInfo> {
+    return { mode: this.modeValue, bandwidth: this.filterValue };
+  }
+
+  async getModeBandwidth(): Promise<RadioModeReadBandwidth> {
+    return this.filterValue;
+  }
+
+  async setModeBandwidth(bandwidth: RadioModeBandwidth): Promise<void> {
+    await this.applyBandwidth(bandwidth);
+  }
+
+  async getSupportedModeBandwidths(): Promise<RadioModeReadBandwidth[]> {
+    return this.getOptions('Filter') ?? [];
+  }
+
+  async getSupportedModes(): Promise<string[]> {
+    const discovered = this.getOptions('Mode');
+    if (discovered && discovered.length > 0) return discovered;
+    return DEFAULT_V7_MODES;
+  }
+
+  async getSpectrumSpans(): Promise<number[]> {
+    return [];
+  }
+
+  async getCurrentSpectrumSpan(): Promise<number | null> {
+    return null;
+  }
+
+  getMeterCapabilities(): MeterCapabilities {
+    return { strength: true, swr: false, alc: false, power: false, powerWatts: false };
+  }
+
+  setKnownFrequency(frequencyHz: number): void {
+    this.frequency = frequencyHz;
+  }
+
+  async getDCD(): Promise<boolean> {
+    return false;
+  }
+
+  getConnectionInfo(): {
+    type: RadioConnectionType;
+    state: RadioConnectionState;
+    config: Partial<RadioConnectionConfig>;
+    diagnostics?: Record<string, unknown>;
+  } {
+    const cfg = this.config;
+    return {
+      type: RadioConnectionType.RCFORB,
+      state: this.state,
+      config: cfg
+        ? { type: 'rcforb', rcforb: { ...cfg, password: cfg.password ? '***' : undefined } }
+        : { type: 'rcforb' },
+      diagnostics: {
+        protocol: 'v7',
+        serverId: this.serverId,
+        serverVersion: this.serverVersion,
+        radioName: this.radioName,
+        roles: this.roles,
+        slots: this.slots,
+        frequencyB: this.frequencyB,
+        authError: this.authError,
+        modesDiscovered: this.modesDiscovered,
+        capabilities: [...this.declarations.keys()],
+      },
+    };
+  }
+
+  getCapabilityBindings(): RadioCapabilityBindings {
+    this.capabilities ??= createRcForbCapabilityBindings(this);
+    return this.capabilities;
+  }
+
+  // ---------------------------------------------------------------------
+  // Capability bridge (used by rcforb-bindings)
+  // ---------------------------------------------------------------------
+
+  isKeyAvailable(name: string): boolean {
+    if (this.values.has(`button/${name}`) || this.values.has(`dropdown/${name}`) || this.values.has(`slider/${name}`)) {
+      return true;
+    }
+    for (const declared of this.declarations.values()) {
+      if (declared.includes(name)) return true;
+    }
+    return false;
+  }
+
+  getOptions(name: string): string[] | undefined {
+    return this.options.get(name);
+  }
+
+  getNumericRange(name: string): NumericRange | undefined {
+    const raw = this.ranges.get(name);
+    if (!raw || raw.length < 2) return undefined;
+    const min = Number(raw[0]);
+    const max = Number(raw[1]);
+    if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return undefined;
+    const step = Number(raw[2]);
+    return {
+      min,
+      max,
+      step: Number.isFinite(step) && step > 0 ? step : undefined,
+    };
+  }
+
+  getRaw(kind: 'button' | 'dropdown' | 'slider', name: string): string | undefined {
+    return this.values.get(`${kind}/${name}`);
+  }
+
+  async setRawKey(kind: 'button' | 'dropdown' | 'slider', name: string, value: string): Promise<void> {
+    this.assertConnected();
+    this.sendLine(`post::${kind}::${name}::${value}`);
+    await this.waitUntil(() => this.values.get(`${kind}/${name}`) === value, ECHO_TIMEOUT_MS, name);
+  }
+
+  onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  // ---------------------------------------------------------------------
+  // Socket lifecycle
+  // ---------------------------------------------------------------------
+
+  private openSocket(host: string, port: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const socket = createSocket({ host, port });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new RadioError({
+          code: RadioErrorCode.CONNECTION_TIMEOUT,
+          message: `RCForb connect timed out after ${CONNECT_TIMEOUT_MS}ms`,
+          userMessage: 'Timed out connecting to RCForb',
+          context: { host, port },
+        }));
+      }, CONNECT_TIMEOUT_MS);
+
+      socket.once('connect', () => {
+        clearTimeout(timer);
+        socket.setNoDelay(true);
+        this.socket = socket;
+        resolve();
+      });
+      socket.once('error', (error) => {
+        clearTimeout(timer);
+        socket.destroy();
+        reject(new RadioError({
+          code: RadioErrorCode.CONNECTION_FAILED,
+          message: error.message,
+          userMessage: 'Failed to connect to RCForb',
+          cause: error,
+          context: { host, port },
+        }));
+      });
+    });
+  }
+
+  private async closeSocket(): Promise<void> {
+    const socket = this.socket;
+    if (!socket) return;
+    this.sendLineSafe('exit');
+    this.socket = null;
+    await new Promise<void>((resolve) => {
+      socket.end(() => resolve());
+      setTimeout(() => {
+        socket.destroy();
+        resolve();
+      }, 500).unref?.();
+    });
+  }
+
+  private teardown(): void {
+    this.stopWatchdog();
+    const socket = this.socket;
+    this.socket = null;
+    socket?.removeAllListeners();
+    socket?.destroy();
+    this.failWaiters(new RadioError({
+      code: RadioErrorCode.CONNECTION_LOST,
+      message: 'RCForb connection closed',
+    }));
+    this.resolveReady();
+    this.resolveLogin('auth-failed');
+  }
+
+  private onSocketClosed(): void {
+    this.stopWatchdog();
+    this.socket = null;
+    this.failWaiters(new RadioError({
+      code: RadioErrorCode.CONNECTION_LOST,
+      message: 'RCForb connection closed by the server',
+      userMessageKey: 'radio:error.rcforbKicked',
+    }));
+    if (this.closing) {
+      if (this.state !== RadioConnectionState.ERROR) {
+        this.setState(RadioConnectionState.DISCONNECTED);
+      }
+      return;
+    }
+    this.setState(RadioConnectionState.ERROR);
+    this.emit('error', new RadioError({
+      code: RadioErrorCode.CONNECTION_LOST,
+      message: 'RCForb connection closed by the server',
+      userMessageKey: 'radio:error.rcforbKicked',
+    }));
+    this.emit('disconnected', 'remote-closed');
+  }
+
+  private onSocketError(error: Error): void {
+    if (this.closing) return;
+    logger.warn('RCForb socket error', error);
+    this.emit('error', new RadioError({
+      code: RadioErrorCode.NETWORK_ERROR,
+      message: error.message,
+      userMessageKey: 'radio:error.rcforbOffline',
+      cause: error,
+    }));
+  }
+
+  private startWatchdog(): void {
+    this.stopWatchdog();
+    this.watchdog = setInterval(() => {
+      if (this.state !== RadioConnectionState.CONNECTED) return;
+      if (Date.now() - this.lastRxAt <= IDLE_TIMEOUT_MS) return;
+      this.emit('error', new RadioError({
+        code: RadioErrorCode.CONNECTION_LOST,
+        message: `No RCForb data for ${IDLE_TIMEOUT_MS}ms`,
+        userMessageKey: 'radio:error.rcforbOffline',
+      }));
+      this.teardown();
+      this.setState(RadioConnectionState.ERROR);
+      this.emit('disconnected', 'idle-timeout');
+    }, 5_000);
+    this.watchdog.unref?.();
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdog) clearInterval(this.watchdog);
+    this.watchdog = null;
+  }
+
+  // ---------------------------------------------------------------------
+  // Protocol
+  // ---------------------------------------------------------------------
+
+  private onData(chunk: Buffer): void {
+    this.lastRxAt = Date.now();
+    this.lineBuffer += chunk.toString('utf8');
+    if (this.lineBuffer.length > MAX_LINE_BUFFER) {
+      logger.warn('RCForb line buffer overflow, dropping connection');
+      this.teardown();
+      this.setState(RadioConnectionState.ERROR);
+      this.emit('error', new RadioError({
+        code: RadioErrorCode.NETWORK_ERROR,
+        message: 'RCForb line buffer overflow',
+      }));
+      return;
+    }
+    let index: number;
+    while ((index = this.lineBuffer.indexOf('\n')) >= 0) {
+      const line = this.lineBuffer.slice(0, index).replace(/\r$/, '');
+      this.lineBuffer = this.lineBuffer.slice(index + 1);
+      if (line.length > 0) this.handleLine(line);
+    }
+  }
+
+  private handleLine(line: string): void {
+    if (line.startsWith('chat::')) return;
+
+    let rest: string;
+    if (line.startsWith('post::')) rest = line.slice(6);
+    else if (line.startsWith('radio::')) rest = line.slice(7);
+    else if (line.startsWith('server::')) rest = line.slice(8);
+    else return;
+
+    const parts = rest.split('::');
+    const kind = parts[0];
+    switch (kind) {
+      case 'state-posted':
+        this.sawAnyState = true;
+        this.sawStatePosted = true;
+        this.resolveReady();
+        return;
+      case 'auth':
+        this.handleAuth(parts.slice(1).join('::'));
+        return;
+      case 'frequency': {
+        const value = Number(parts[1]);
+        if (Number.isFinite(value)) {
+          this.frequency = value;
+          this.sawAnyState = true;
+          this.emit('frequencyChanged', value);
+          this.checkWaiters();
+        }
+        return;
+      }
+      case 'frequencyB': {
+        const value = Number(parts[1]);
+        if (Number.isFinite(value)) this.frequencyB = value;
+        return;
+      }
+      case 'id':
+        this.serverId = parts[1] ?? '';
+        this.sawAnyState = true;
+        return;
+      case 'version':
+        this.serverVersion = parts[1] ?? '';
+        return;
+      case 'radio':
+        this.radioName = parts.slice(1).join('::');
+        return;
+      case 'driver':
+        return;
+      case 'user_in': {
+        const entry = parts.slice(1).join('::');
+        this.roles = entry;
+        const user = entry.replace(/^\([A-Z]+\)\s*/, '');
+        if (this.config?.user && user.toLowerCase() === this.config.user.toLowerCase()) {
+          this.resolveLogin('ok');
+        }
+        return;
+      }
+      case 'user_out':
+        return;
+      case 'slots': {
+        const value = Number(parts[1]);
+        this.slots = Number.isFinite(value) ? value : null;
+        return;
+      }
+      case 'smeter':
+      case 'smeterB':
+        this.handleSMeter(parts.slice(1).join('::'));
+        return;
+      case 'buttons':
+      case 'dropdowns':
+      case 'sliders':
+      case 'messages':
+      case 'statuses': {
+        const declared = (parts[1] ?? '').split(',').map((item) => item.trim()).filter(Boolean);
+        const single = kind === 'statuses' ? 'status' : kind.slice(0, -1);
+        this.declarations.set(single, declared);
+        this.notifyStateListeners();
+        return;
+      }
+      case 'list':
+        if (parts[1]) {
+          this.options.set(parts[1], (parts.slice(2).join('::')).split(',').map((item) => item.trim()).filter(Boolean));
+          if (parts[1] === 'Mode') this.modesDiscovered = true;
+          this.notifyStateListeners();
+        }
+        return;
+      case 'range':
+        if (parts[1]) this.ranges.set(parts[1], parts.slice(2).join('::').split(','));
+        return;
+      case 'button':
+      case 'dropdown':
+      case 'slider':
+      case 'status':
+      case 'message':
+      case 'meter':
+        if (parts[1] !== undefined) {
+          this.applyValue(kind as KeyKind, parts[1], parts.slice(2).join('::'));
+        }
+        return;
+      case 'transition':
+        // 仅提示：V7 的发射租约由音频通道控制帧确认，P1 处理。
+        return;
+      case 'radio-in-use':
+        this.emit('error', new RadioError({
+          code: RadioErrorCode.DEVICE_BUSY,
+          message: 'RCForb radio is in use',
+          userMessageKey: 'radio:error.rcforbRadioInUse',
+        }));
+        return;
+      default:
+        return;
+    }
+  }
+
+  private applyValue(kind: KeyKind, name: string, value: string): void {
+    this.values.set(`${kind}/${name}`, value);
+    if (kind === 'dropdown' && name === 'Mode') this.modeValue = value;
+    if (kind === 'dropdown' && name === 'Filter') this.filterValue = value;
+    this.sawAnyState = true;
+    this.checkWaiters();
+    this.notifyStateListeners();
+  }
+
+  private handleAuth(message: string): void {
+    this.authError = message;
+    this.resolveLogin('auth-failed');
+    this.emit('error', new RadioError({
+      code: RadioErrorCode.AUTH_FAILED,
+      message: `RCForb authentication failed: ${message}`,
+      userMessageKey: 'radio:error.rcforbCredentialError',
+      context: { serverMessage: message },
+    }));
+  }
+
+  private handleSMeter(payload: string): void {
+    const [label = '', rawText = '0'] = payload.split(',');
+    const raw = Number(rawText);
+    if (!Number.isFinite(raw)) return;
+    const match = /^S(\d+)(?:\+(\d+))?/i.exec(label.trim());
+    const sUnits = match ? Number(match[1]) : 0;
+    const dbAboveS9 = match && match[2] ? Number(match[2]) : 0;
+    const dbOffset = (sUnits - 9) * 6 + dbAboveS9;
+    const level = buildLevelMeterReading(raw, dbOffset, this.frequency || 14_074_000, 's-meter', label.trim());
+    const data: MeterData = { swr: null, alc: null, level, power: null };
+    this.emit('meterData', data);
+  }
+
+  // ---------------------------------------------------------------------
+  // Connect handshake
+  // ---------------------------------------------------------------------
+
+  private awaitReady(): Promise<void> {
+    if (this.sawStatePosted) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(quiet);
+        this.readyResolve = null;
+        resolve();
+      };
+      // Some V7 servers omit `state-posted`; fall back to a quiet period after
+      // the first state line so login is still sent after the initial push.
+      const quiet = setInterval(() => {
+        if (this.sawAnyState && Date.now() - this.lastRxAt > 400) finish();
+      }, 100);
+      quiet.unref?.();
+      const timer = setTimeout(() => {
+        if (settled) return;
+        if (this.sawAnyState) {
+          finish();
+          return;
+        }
+        settled = true;
+        clearInterval(quiet);
+        this.readyResolve = null;
+        reject(new RadioError({
+          code: RadioErrorCode.CONNECTION_TIMEOUT,
+          message: 'RCForb did not publish any state',
+          userMessageKey: 'radio:error.rcforbReadyTimeout',
+        }));
+      }, READY_TIMEOUT_MS);
+      timer.unref?.();
+      this.readyResolve = finish;
+    });
+  }
+
+  private resolveReady(): void {
+    this.readyResolve?.();
+  }
+
+  private async login(user: string, password: string): Promise<void> {
+    const digest = createHash('md5').update(password, 'utf8').digest('hex');
+    this.sendLine(`login ${user} ${digest}`);
+    const outcome = await new Promise<'ok' | 'auth-failed' | 'timeout'>((resolve) => {
+      const timer = setTimeout(() => {
+        this.loginWaiter = null;
+        resolve('timeout');
+      }, LOGIN_TIMEOUT_MS);
+      this.loginWaiter = {
+        resolve: (result) => {
+          clearTimeout(timer);
+          this.loginWaiter = null;
+          resolve(result);
+        },
+        timer,
+      };
+    });
+    if (outcome === 'auth-failed') {
+      logger.warn('RCForb login rejected; continuing as guest');
+    } else if (outcome === 'timeout') {
+      logger.warn('RCForb login not acknowledged; continuing as guest');
+    }
+  }
+
+  private resolveLogin(result: 'ok' | 'auth-failed'): void {
+    this.loginWaiter?.resolve(result);
+  }
+
+  // ---------------------------------------------------------------------
+  // IO helpers
+  // ---------------------------------------------------------------------
+
+  private sendLineSafe(line: string): void {
+    try {
+      if (this.socket && !this.socket.destroyed && this.socket.writable) {
+        this.socket.write(`${line}\n`);
+      }
+    } catch {
+      // Best effort during shutdown.
+    }
+  }
+
+  private sendLine(line: string): void {
+    this.assertConnected();
+    this.socket!.write(`${line}\n`);
+  }
+
+  private assertSocketAlive(): void {
+    if (!this.socket || this.socket.destroyed) {
+      throw new RadioError({
+        code: RadioErrorCode.CONNECTION_LOST,
+        message: 'RCForb connection closed during connect',
+        userMessageKey: 'radio:error.rcforbOffline',
+      });
+    }
+  }
+
+  private assertConnected(): void {
+    if (!this.socket || this.socket.destroyed || !this.socket.writable) {
+      throw new RadioError({
+        code: RadioErrorCode.INVALID_STATE,
+        message: 'RCForb connection is not open',
+        userMessageKey: 'radio:error.rcforbOffline',
+      });
+    }
+  }
+
+  private waitUntil(test: () => boolean, timeoutMs: number, label: string): Promise<void> {
+    if (test()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        test,
+        resolve: () => {
+          clearTimeout(waiter.timer);
+          this.waiters.delete(waiter);
+          resolve();
+        },
+        reject: (error) => {
+          clearTimeout(waiter.timer);
+          this.waiters.delete(waiter);
+          reject(error);
+        },
+        timer: setTimeout(() => {
+          this.waiters.delete(waiter);
+          reject(new RadioError({
+            code: RadioErrorCode.OPERATION_TIMEOUT,
+            message: `RCForb did not confirm ${label} within ${timeoutMs}ms`,
+            userMessageKey: 'radio:error.rcforbReadyTimeout',
+          }));
+        }, timeoutMs),
+      };
+      waiter.timer.unref?.();
+      this.waiters.add(waiter);
+    });
+  }
+
+  private checkWaiters(): void {
+    for (const waiter of [...this.waiters]) {
+      if (waiter.test()) waiter.resolve();
+    }
+  }
+
+  private failWaiters(error: RadioError): void {
+    for (const waiter of [...this.waiters]) {
+      waiter.reject(error);
+    }
+  }
+
+  private setState(state: RadioConnectionState): void {
+    if (this.state === state) return;
+    this.state = state;
+    this.emit('stateChanged', state);
+  }
+
+  private notifyStateListeners(): void {
+    for (const listener of [...this.stateListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        logger.debug('RCForb capability listener failed', error);
+      }
+    }
+  }
+}

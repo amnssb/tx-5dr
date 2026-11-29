@@ -28,7 +28,7 @@ import {
 } from './linux-usb-audio-identity.js';
 
 const logger = createLogger('AudioDeviceManager');
-type RadioType = 'none' | 'network' | 'serial' | 'icom-wlan' | 'tci';
+type RadioType = 'none' | 'network' | 'serial' | 'icom-wlan' | 'tci' | 'rcforb';
 type AudioDirection = 'input' | 'output';
 type AudioDeviceAvailability = 'available' | 'cached' | 'active';
 

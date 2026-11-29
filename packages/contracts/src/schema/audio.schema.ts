@@ -175,7 +175,7 @@ export const AudioDeviceSettingsResponseSchema = z.object({
 
 export const AudioSettingsResolveRequestSchema = z.object({
   audio: AudioDeviceSettingsSchema,
-  radioType: z.enum(['none', 'network', 'serial', 'icom-wlan', 'tci']).optional(),
+  radioType: z.enum(['none', 'network', 'serial', 'icom-wlan', 'tci', 'rcforb']).optional(),
 });
 
 export const AudioSettingsResolveResponseSchema = z.object({

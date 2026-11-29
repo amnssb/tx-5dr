@@ -12,6 +12,7 @@ import { RadioError, RadioErrorCode } from '../../utils/errors/RadioError.js';
 import type { IRadioConnection, RadioConnectionConfig } from './IRadioConnection.js';
 import { IcomWlanConnection } from './IcomWlanConnection.js';
 import { TciConnection } from './TciConnection.js';
+import { RcForbConnection } from './RcForbConnection.js';
 import { HamlibConnection } from './HamlibConnection.js';
 import { NullConnection } from './NullConnection.js';
 import { createLogger } from '../../utils/logger.js';
@@ -50,6 +51,10 @@ export class RadioConnectionFactory {
         logger.debug('Creating TCI connection instance');
         return new TciConnection();
 
+      case 'rcforb':
+        logger.debug('Creating RCForb connection instance');
+        return new RcForbConnection();
+
       case 'network':
       case 'serial':
         logger.debug(`Creating Hamlib connection instance (${config.type})`);
@@ -65,7 +70,7 @@ export class RadioConnectionFactory {
           message: `Unsupported connection type: ${(config as any).type}`,
           userMessage: 'Unsupported radio connection type',
           suggestions: [
-            'Supported types: icom-wlan, tci, network, serial',
+            'Supported types: icom-wlan, tci, rcforb, network, serial',
             'Check the connection type in the configuration file',
           ],
         });
