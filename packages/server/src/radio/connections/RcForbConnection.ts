@@ -32,11 +32,12 @@ import {
   type RadioModeReadBandwidth,
   type SetRadioModeOptions,
 } from './IRadioConnection.js';
-import { RadioError, RadioErrorCode, RadioErrorSeverity } from '../../utils/errors/RadioError.js';
+import { RadioError, RadioErrorCode } from '../../utils/errors/RadioError.js';
 import { createLogger } from '../../utils/logger.js';
 import { buildLevelMeterReading } from './meterUtils.js';
 import { createRcForbCapabilityBindings } from '../capabilities/rcforb-bindings.js';
 import type { RadioCapabilityBindings } from '../capabilities/types.js';
+import { RcForbAudioChannel } from './RcForbAudioChannel.js';
 
 const logger = createLogger('RcForbConnection');
 
@@ -46,6 +47,8 @@ const LOGIN_TIMEOUT_MS = 3_000;
 const ECHO_TIMEOUT_MS = 2_500;
 const IDLE_TIMEOUT_MS = 15_000;
 const MAX_LINE_BUFFER = 256 * 1024;
+const LEASE_TIMEOUT_MS = 2_500;
+const RELEASE_TIMEOUT_MS = 1_000;
 
 const DEFAULT_V7_MODES = ['AM', 'FM', 'USB', 'LSB', 'CW', 'PKT', 'RTTY'];
 
@@ -96,6 +99,17 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   private readyResolve: (() => void) | null = null;
   private sawAnyState = false;
   private sawStatePosted = false;
+
+  private audio: RcForbAudioChannel | null = null;
+  private audioSessionMatched = false;
+  private audioFrames = 0;
+  private audioBytes = 0;
+  private controlOn = 0;
+  private controlOff = 0;
+  private lease: 'idle' | 'requesting' | 'granted' = 'idle';
+  private releasing = false;
+  private grantWaiter: ((granted: boolean) => void) | null = null;
+  private releaseWaiter: (() => void) | null = null;
   private loginWaiter: { resolve: (result: 'ok' | 'auth-failed') => void; timer: NodeJS.Timeout } | null = null;
   private capabilities: RadioCapabilityBindings | null = null;
 
@@ -149,6 +163,8 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
       }
       this.assertSocketAlive();
 
+      await this.connectAudio(cfg);
+
       this.startWatchdog();
       this.setState(RadioConnectionState.CONNECTED);
       this.emit('connected');
@@ -173,13 +189,14 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   async disconnect(reason?: string): Promise<void> {
     this.closing = true;
     this.stopWatchdog();
+    this.closeAudio();
     await this.closeSocket();
     this.setState(RadioConnectionState.DISCONNECTED);
     this.emit('disconnected', reason);
   }
 
   isCriticalOperationActive(): boolean {
-    return false;
+    return this.lease !== 'idle';
   }
 
   async setFrequency(frequency: number): Promise<void> {
@@ -192,17 +209,16 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
     return this.frequency;
   }
 
-  async setPTT(_enabled: boolean): Promise<void> {
-    throw new RadioError({
-      code: RadioErrorCode.PTT_ACTIVATION_FAILED,
-      message: 'RCForb V7 transmit is not enabled in this phase',
-      userMessage: 'RCForb transmit is not enabled yet',
-      severity: RadioErrorSeverity.ERROR,
-    });
+  async setPTT(enabled: boolean): Promise<void> {
+    if (enabled) {
+      await this.keyUp();
+      return;
+    }
+    await this.keyDown();
   }
 
   async getPTT(): Promise<boolean> {
-    return false;
+    return this.lease === 'granted';
   }
 
   supportsRadioTune(): boolean {
@@ -321,6 +337,15 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
         authError: this.authError,
         modesDiscovered: this.modesDiscovered,
         capabilities: [...this.declarations.keys()],
+        audio: {
+          connected: this.audio?.isConnected() ?? false,
+          sessionMatched: this.audioSessionMatched,
+          frames: this.audioFrames,
+          bytes: this.audioBytes,
+          controlOn: this.controlOn,
+          controlOff: this.controlOff,
+          lease: this.lease,
+        },
       },
     };
   }
@@ -378,6 +403,152 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   }
 
   // ---------------------------------------------------------------------
+  // Transmit lease and audio channel (P1)
+  // ---------------------------------------------------------------------
+
+  private async connectAudio(cfg: RcForbConfig): Promise<void> {
+    this.closeAudio();
+    const session = cfg.user && cfg.password
+      ? `${cfg.user.toLowerCase()},${createHash('md5').update(cfg.password, 'utf8').digest('hex')}`
+      : 'guest,';
+    const channel = new RcForbAudioChannel();
+    channel.on('control', (type) => this.handleControlFrame(type));
+    channel.on('audio', (payload) => this.handleAudioFrame(payload));
+    channel.on('sessionEcho', (sessionId) => {
+      this.audioSessionMatched = sessionId === session;
+    });
+    channel.on('error', (error) => logger.warn('RCForb audio channel error', error));
+    channel.on('close', () => {
+      if (this.audio !== channel) return;
+      this.audio = null;
+      this.abortLease();
+      logger.warn('RCForb audio channel closed; transmit is disabled');
+    });
+    try {
+      await channel.connect(cfg.host, cfg.audioPort, session, 2_000);
+      this.audio = channel;
+      logger.info(`RCForb audio channel connected on ${cfg.audioPort}`);
+    } catch (error) {
+      channel.close();
+      this.audio = null;
+      logger.warn('RCForb audio channel unavailable; transmit stays disabled', error);
+    }
+  }
+
+  private closeAudio(): void {
+    const audio = this.audio;
+    this.audio = null;
+    audio?.removeAllListeners();
+    audio?.close();
+    this.abortLease();
+  }
+
+  private handleControlFrame(type: number): void {
+    if (type === 2) {
+      this.controlOn += 1;
+      this.grantWaiter?.(true);
+      return;
+    }
+    if (type === 1) {
+      this.controlOff += 1;
+      if (this.releasing) {
+        this.releaseWaiter?.();
+        return;
+      }
+      if (this.lease === 'granted') {
+        this.lease = 'idle';
+        this.emit('error', new RadioError({
+          code: RadioErrorCode.TX_INTERRUPTED,
+          message: 'RCForb remote station ended the transmission',
+          userMessageKey: 'radio:error.rcforbTxInterrupted',
+        }));
+      }
+    }
+  }
+
+  private handleAudioFrame(payload: Buffer): void {
+    // Speex decoding is not wired yet; frames are counted for diagnostics only.
+    this.audioFrames += 1;
+    this.audioBytes += payload.length;
+  }
+
+  private async keyUp(): Promise<void> {
+    if (!this.audio?.isConnected()) {
+      throw new RadioError({
+        code: RadioErrorCode.PTT_ACTIVATION_FAILED,
+        message: 'RCForb audio channel is not connected',
+        userMessageKey: 'radio:error.rcforbMissingAudioDevice',
+      });
+    }
+    if (this.lease === 'granted') return;
+    if (this.lease === 'requesting') {
+      throw new RadioError({
+        code: RadioErrorCode.INVALID_OPERATION,
+        message: 'RCForb transmit request is already pending',
+      });
+    }
+    this.assertConnected();
+    this.lease = 'requesting';
+    const granted = this.waitForGrant(LEASE_TIMEOUT_MS);
+    this.sendLine('post::button::TX::1');
+    if (!(await granted)) {
+      this.sendLineSafe('post::button::TX::0');
+      this.lease = 'idle';
+      throw new RadioError({
+        code: RadioErrorCode.PTT_ACTIVATION_FAILED,
+        message: 'RCForb did not grant transmit in time',
+        userMessageKey: 'radio:error.rcforbTxInterrupted',
+      });
+    }
+    this.lease = 'granted';
+  }
+
+  private async keyDown(): Promise<void> {
+    if (this.lease === 'idle') return;
+    this.releasing = true;
+    const released = this.waitForRelease(RELEASE_TIMEOUT_MS);
+    this.sendLineSafe('post::button::TX::0');
+    await released;
+    this.releasing = false;
+    this.lease = 'idle';
+  }
+
+  private waitForGrant(timeoutMs: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.grantWaiter = null;
+        resolve(false);
+      }, timeoutMs);
+      this.grantWaiter = (granted) => {
+        clearTimeout(timer);
+        this.grantWaiter = null;
+        resolve(granted);
+      };
+    });
+  }
+
+  private waitForRelease(timeoutMs: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.releaseWaiter = null;
+        resolve(false);
+      }, timeoutMs);
+      this.releaseWaiter = () => {
+        clearTimeout(timer);
+        this.releaseWaiter = null;
+        resolve(true);
+      };
+    });
+  }
+
+  private abortLease(): void {
+    this.lease = 'idle';
+    this.releasing = false;
+    this.grantWaiter?.(false);
+    this.releaseWaiter?.();
+  }
+
+  // ---------------------------------------------------------------------
   // Socket lifecycle
   // ---------------------------------------------------------------------
 
@@ -430,6 +601,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
 
   private teardown(): void {
     this.stopWatchdog();
+    this.closeAudio();
     const socket = this.socket;
     this.socket = null;
     socket?.removeAllListeners();

@@ -13,9 +13,10 @@ it does for any other backend.
 | V7 audio (length-prefixed frames) | TCP | 4524 |
 | V10 control + Opus audio | UDP | 4525 |
 
-P0 implements **V7 control only**. V10 and V7 audio/PTT are follow-up phases.
-The `protocol` config field accepts `auto` / `v7` / `v10`; `auto` reserves the
-probe-and-fallback shape but currently connects V7.
+P0 implements the V7 control channel. P1 adds the V7 audio channel (session id,
+control frames, frame statistics) and the transmit lease. V10 and V7 transmit
+audio remain follow-up phases. The `protocol` config field accepts `auto` / `v7`
+/ `v10`; `auto` reserves the probe-and-fallback shape but currently connects V7.
 
 ## Connection and state ownership
 
@@ -53,7 +54,33 @@ inventing a mapping.
 - An authentication rejection keeps the session as guest; it does not tear down
   the connection.
 - 15 seconds without any line is treated as a lost connection.
-- Transmit is fail-closed in P0: `setPTT` rejects with `PTT_ACTIVATION_FAILED`.
+
+## Transmit lease
+
+V7 has no explicit key-up acknowledgement on the control channel. The lease is
+carried by the audio channel's control frames: `type=2` grants transmit and
+`type=1` releases it. The `TX` state echo and `transition` lines are hints only
+and never start a transmission.
+
+- `setPTT(true)` sends `TX::1`, then waits up to 2.5 s for the grant frame. A
+  timeout sends `TX::0` and fails with `PTT_ACTIVATION_FAILED`.
+- `setPTT(false)` sends `TX::0` and waits up to 1 s for the release frame; the
+  release is best effort and never throws.
+- A release frame that arrives while transmitting, without a local release
+  request, is a remote revocation: the lease ends and `TX_INTERRUPTED` is
+  emitted.
+- Without a connected audio channel there is no lease source, so transmit fails
+  closed with `radio:error.rcforbMissingAudioDevice`.
+- `isCriticalOperationActive()` is true while a request or grant is active.
+
+The audio channel also carries the session id (64-byte frame, `guest,` or
+`<user>,<md5>`). It is sent once on connect, resent once if the server echoes a
+different value, and never logged.
+
+RX audio frames are received and counted (frames, bytes, min/max in diagnostics)
+but are not decoded yet: V7 uses Speex at 8 kHz and TX-5DR's audio contract
+expects Float32 PCM. Wiring a decoder is a separate dependency decision; until
+then no `audioFrame` events are emitted for RCForb.
 
 ## Permissions
 

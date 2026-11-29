@@ -34,6 +34,9 @@ that generation remain in use. V10 has been validated against a mock so far.
   store a password equivalent and the UI/docs must say so.
 - Speex audio quality is sufficient for control and receive; digital-mode
   transmit quality is unproven.
+- V7 receive audio is Speex at 8 kHz. Frames are received and counted from P1,
+  but decoding into TX-5DR's Float32 audio contract needs a Speex decoder
+  dependency that has not been chosen yet.
 
 ## Scope of the first phase (P0)
 

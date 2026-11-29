@@ -24,13 +24,35 @@ const STATE_LINES = [
   'post::state-posted',
 ];
 
+function controlFrame(type: number): Buffer {
+  const payload = Buffer.from('123');
+  const frame = Buffer.alloc(10 + payload.length);
+  frame.writeInt32LE(payload.length, 0);
+  frame[4] = type;
+  payload.copy(frame, 10);
+  return frame;
+}
+
+function audioFrame(size = 188): Buffer {
+  const frame = Buffer.alloc(10 + size);
+  frame.writeInt32LE(size, 0);
+  frame[4] = 1;
+  return frame;
+}
+
 class FakeV7Server {
   private server: Server | null = null;
+  private audioServer: Server | null = null;
   private readonly sockets = new Set<Socket>();
+  private readonly audioSockets = new Set<Socket>();
   private buffers = new Map<Socket, string>();
+  private audioBuffers = new Map<Socket, Buffer>();
   readonly received: string[] = [];
+  readonly sessionIds: string[] = [];
   authMode: 'ok' | 'reject' = 'ok';
+  pttGrantMode: 'frame' | 'none' = 'frame';
   port = 0;
+  audioPort = 0;
 
   async start(): Promise<number> {
     this.server = createServer((socket) => {
@@ -40,9 +62,51 @@ class FakeV7Server {
       socket.on('close', () => this.sockets.delete(socket));
       socket.on('error', () => undefined);
     });
+    this.audioServer = createServer((socket) => {
+      this.audioSockets.add(socket);
+      this.audioBuffers.set(socket, Buffer.alloc(0));
+      socket.on('data', (chunk) => this.onAudioData(socket, chunk));
+      socket.on('close', () => this.audioSockets.delete(socket));
+      socket.on('error', () => undefined);
+    });
     await new Promise<void>((resolve) => this.server!.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => this.audioServer!.listen(0, '127.0.0.1', () => resolve()));
     this.port = (this.server!.address() as { port: number }).port;
+    this.audioPort = (this.audioServer!.address() as { port: number }).port;
     return this.port;
+  }
+
+  sendControl(type: number): void {
+    for (const socket of this.audioSockets) socket.write(controlFrame(type));
+  }
+
+  sendAudioFrames(count: number, size = 188): void {
+    for (const socket of this.audioSockets) {
+      for (let index = 0; index < count; index += 1) socket.write(audioFrame(size));
+    }
+  }
+
+  private onAudioData(socket: Socket, chunk: Buffer): void {
+    let buffer = Buffer.concat([this.audioBuffers.get(socket) ?? Buffer.alloc(0), chunk]);
+    while (buffer.length >= 4) {
+      const length = buffer.readInt32LE(0);
+      if (length === 54) {
+        if (buffer.length < 64) break;
+        const textLength = buffer.readInt32LE(4);
+        const text = buffer.subarray(8, 8 + textLength).toString('utf8');
+        this.sessionIds.push(text);
+        socket.write(buffer.subarray(0, 64));
+        buffer = buffer.subarray(64);
+        continue;
+      }
+      if (length >= 1 && length <= 2047) {
+        if (buffer.length < 10 + length) break;
+        buffer = buffer.subarray(10 + length);
+        continue;
+      }
+      buffer = buffer.subarray(1);
+    }
+    this.audioBuffers.set(socket, buffer);
   }
 
   broadcast(line: string): void {
@@ -52,11 +116,18 @@ class FakeV7Server {
   async stop(): Promise<void> {
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
+    for (const socket of this.audioSockets) socket.destroy();
+    this.audioSockets.clear();
     await new Promise<void>((resolve) => {
       if (!this.server) return resolve();
       this.server.close(() => resolve());
     });
+    await new Promise<void>((resolve) => {
+      if (!this.audioServer) return resolve();
+      this.audioServer.close(() => resolve());
+    });
     this.server = null;
+    this.audioServer = null;
   }
 
   private onData(socket: Socket, chunk: string): void {
@@ -93,6 +164,11 @@ class FakeV7Server {
       socket.end();
       return;
     }
+    if (line === 'post::button::TX::1') {
+      if (this.pttGrantMode === 'frame') setTimeout(() => this.sendControl(2), 10);
+    } else if (line === 'post::button::TX::0') {
+      if (this.pttGrantMode === 'frame') setTimeout(() => this.sendControl(1), 10);
+    }
     if (line.startsWith('post::frequency::')
       || line.startsWith('post::dropdown::')
       || line.startsWith('post::slider::')
@@ -112,17 +188,39 @@ afterEach(async () => {
   server = undefined;
 });
 
-async function connect(options: { user?: string; password?: string; authMode?: 'ok' | 'reject' } = {}) {
+async function unusedPort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+  const port = (probe.address() as { port: number }).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function connect(options: {
+  user?: string;
+  password?: string;
+  authMode?: 'ok' | 'reject';
+  withAudio?: boolean;
+} = {}) {
   server = new FakeV7Server();
   server.authMode = options.authMode ?? 'ok';
   const port = await server.start();
+  const audioPort = options.withAudio === false ? await unusedPort() : server.audioPort;
   connection = new RcForbConnection();
   await connection.connect({
     type: 'rcforb',
     rcforb: {
       host: '127.0.0.1',
       port,
-      audioPort: 4524,
+      audioPort,
       protocol: 'v7',
       user: options.user,
       password: options.password,
@@ -198,12 +296,52 @@ describe('RcForbConnection', () => {
     expect(result).toMatchObject({ frequencyApplied: true, modeApplied: true, frequencyConfirmed: true, modeConfirmed: true });
   });
 
-  it('fails closed for transmit in P0', async () => {
+  it('grants transmit only after the audio control frame and releases on request', async () => {
     const { connection } = await connect();
+    await expect(connection.getPTT()).resolves.toBe(false);
+    await connection.setPTT(true);
+    await expect(connection.getPTT()).resolves.toBe(true);
+    expect(connection.isCriticalOperationActive()).toBe(true);
+    await connection.setPTT(false);
+    await expect(connection.getPTT()).resolves.toBe(false);
+    expect(connection.isCriticalOperationActive()).toBe(false);
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { controlOn: number; controlOff: number };
+    expect(audio.controlOn).toBe(1);
+    expect(audio.controlOff).toBe(1);
+  });
+
+  it('fails closed when the audio channel is unavailable', async () => {
+    const { connection } = await connect({ withAudio: false });
     await expect(connection.setPTT(true)).rejects.toMatchObject({
       code: RadioErrorCode.PTT_ACTIVATION_FAILED,
     });
+    await expect(connection.getPTT()).resolves.toBe(false);
     expect(connection.isCriticalOperationActive()).toBe(false);
+  });
+
+  it('reports a remote revocation while transmitting', async () => {
+    const { connection, server } = await connect();
+    const errors: Array<{ code?: string }> = [];
+    connection.on('error', (error) => errors.push(error as { code?: string }));
+    await connection.setPTT(true);
+    server.sendControl(1);
+    await waitFor(() => errors.length > 0);
+    await expect(connection.getPTT()).resolves.toBe(false);
+    expect(errors[0]?.code).toBe(RadioErrorCode.TX_INTERRUPTED);
+  });
+
+  it('sends the session id and counts received audio frames', async () => {
+    const { connection, server } = await connect({ user: 'test', password: 'secret' });
+    await waitFor(() => server.sessionIds.length > 0);
+    expect(server.sessionIds[0]).toMatch(/^test,[0-9a-f]{32}$/);
+    server.sendAudioFrames(10);
+    await waitFor(() => {
+      const audio = connection.getConnectionInfo().diagnostics?.audio as { frames: number } | undefined;
+      return audio?.frames === 10;
+    });
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { bytes: number; sessionMatched: boolean };
+    expect(audio.bytes).toBe(10 * 188);
+    expect(audio.sessionMatched).toBe(true);
   });
 
   it('maps the conservative capability set onto declared V7 keys', async () => {
