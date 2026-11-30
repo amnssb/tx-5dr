@@ -1079,6 +1079,18 @@ export class PhysicalRadioManager extends EventEmitter<PhysicalRadioManagerEvent
           connectionType: 'tci',
         };
 
+      case 'rcforb': {
+        const diagnostics = this.connection?.getConnectionInfo().diagnostics ?? {};
+        const remoteModel = typeof diagnostics.radioName === 'string' && diagnostics.radioName
+          ? diagnostics.radioName
+          : 'RCForb';
+        return {
+          manufacturer: 'RemoteHams',
+          model: remoteModel,
+          connectionType: 'rcforb',
+        };
+      }
+
       case 'icom-wlan': {
         const detectedInfo = typeof (this.connection as any).getDetectedRadioInfo === 'function'
           ? (this.connection as any).getDetectedRadioInfo()

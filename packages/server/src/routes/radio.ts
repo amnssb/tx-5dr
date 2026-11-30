@@ -296,6 +296,10 @@ function isHardwareSameTarget(a: HamlibConfig, b: HamlibConfig): boolean {
       const right = new Set(resolveTciEndpointCandidates(b.tci));
       return resolveTciEndpointCandidates(a.tci).some((endpoint) => right.has(endpoint));
     }
+    case 'rcforb': {
+      if (!a.rcforb || !b.rcforb) return false;
+      return a.rcforb.host === b.rcforb.host && a.rcforb.port === b.rcforb.port;
+    }
     default: return true;
   }
 }
@@ -329,6 +333,7 @@ function describeHardware(config: HamlibConfig): string {
     case 'network': return `Network ${config.network?.host || ''}:${config.network?.port || ''}`;
     case 'icom-wlan': return `ICOM WLAN ${config.icomWlan?.ip || ''}`;
     case 'tci': return config.tci ? `TCI ${resolveTciEndpointCandidates(config.tci).join(', ')}` : 'TCI';
+    case 'rcforb': return config.rcforb ? `RCForb ${config.rcforb.host}:${config.rcforb.port}` : 'RCForb';
     default: return 'Unknown';
   }
 }

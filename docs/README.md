@@ -13,6 +13,7 @@ operation guides belong in [tx-5dr-site](https://github.com/boybook/tx-5dr-site)
 - [Desktop startup readiness](architecture/desktop-startup.md)
 - [Radio parameter capabilities](architecture/radio-capabilities.md)
 - [ICOM integration and protocol-library boundary](architecture/icom-integration.md)
+- [RCForb integration and remote-station backend](architecture/rcforb-integration.md)
 - [Realtime audio, soundcard IF input and transport](architecture/realtime-audio.md)
 - [Spectrum amplitude and rendering](architecture/spectrum.md)
 - [Persistence durability and sync checkpoints](architecture/persistence-durability.md)
@@ -38,6 +39,7 @@ in the site repository. Host, SDK, plugin and data-format versions are separate.
 - [WSJT-X staged decode lifecycle](decisions/wsjtx-decode-lifecycle.md)
 - [RTTY over AFSK](decisions/rtty-afsk.md)
 - [Desktop shell, stations and the bridge contract](decisions/desktop-remote-station.md)
+- [RCForb: V7 first, V10 as the quality path](decisions/rcforb-v7-first.md)
 
 ## Development
 

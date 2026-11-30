@@ -13255,7 +13255,7 @@ __metadata:
   dependencies:
     eventemitter3: "npm:^5.0.1"
     ws: "npm:^8.18.3"
-  checksum: 10c0/2c5c7754a24a831cb4b7b26f5dc1a9904227e0600496672b484b0e4d37f523a626d9790d1e1788085b31c56d61c02644bf1eb4bedbd7aa71dd90a3f3e6c5c182
+  checksum: 10c0/8a51a3a5998e8dc5a6b115f1b20c7459f889ffe7d6ce1444b0d9ec7df867b150576eac8976be2cd3bbf098aa6c1304b7eca7a608e82db5d88a3fd6fac62772fb
   languageName: node
   linkType: hard
 

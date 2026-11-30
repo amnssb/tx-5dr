@@ -41,6 +41,11 @@ export enum RadioConnectionType {
   TCI = 'tci',
 
   /**
+   * RCForb（RemoteHams）远端服务连接
+   */
+  RCFORB = 'rcforb',
+
+  /**
    * Hamlib 连接（支持多种型号）
    */
   HAMLIB = 'hamlib',

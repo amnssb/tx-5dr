@@ -231,6 +231,26 @@ export const TciConfigSchema = z.object({
 });
 
 /**
+ * RCForb 服务端连接配置Schema
+ *
+ * RCForb 是第三方远程电台服务（RemoteHams）。TX-5DR 作为客户端连接远端
+ * RCForb Server：V7 为 TCP 行文本控制（默认 4525）+ TCP 帧音频（默认 4524），
+ * V10 为 UDP（Opus）。`protocol: 'auto'` 先探测 V10，超时后回退 V7。
+ *
+ * 注意：密码以 MD5 形式在网络上传输（协议本身如此），且配置持久化为明文，
+ * 与现有 remoteAccess 凭据一致；日志与错误中不得出现。
+ */
+export const RcForbConfigSchema = z.object({
+  host: z.string().min(1),
+  port: z.number().int().min(1).max(65535).default(4525),
+  audioPort: z.number().int().min(1).max(65535).default(4524),
+  protocol: z.enum(['auto', 'v7', 'v10']).default('auto'),
+  user: z.string().optional(),
+  password: z.string().optional(),
+});
+export type RcForbConfig = z.infer<typeof RcForbConfigSchema>;
+
+/**
  * 串口连接配置Schema
  */
 export const SerialConnectionConfigSchema = z.object({
@@ -284,7 +304,7 @@ export type FakeFrequencyConfig = z.infer<typeof FakeFrequencyConfigSchema>;
  * - 根据 type 字段读取对应的配置对象
  */
 export const HamlibConfigSchema = z.object({
-  type: z.enum(['none', 'network', 'serial', 'icom-wlan', 'tci']),
+  type: z.enum(['none', 'network', 'serial', 'icom-wlan', 'tci', 'rcforb']),
   hamlibExecutionMode: z.enum(['process', 'in-process']).optional(),
 
   // 网络模式配置
@@ -295,6 +315,9 @@ export const HamlibConfigSchema = z.object({
 
   // TCI / SunSDR 模式配置
   tci: TciConfigSchema.optional(),
+
+  // RCForb（RemoteHams）远端服务配置
+  rcforb: RcForbConfigSchema.optional(),
 
   // 串口模式配置
   serial: SerialConnectionConfigSchema.optional(),
@@ -377,7 +400,7 @@ export const RadioInfoSchema = z.object({
   /** Hamlib 电台型号 ID (serial/network 模式使用，icom-wlan 模式可选) */
   rigModel: z.number().optional(),
   /** 连接类型 */
-  connectionType: z.enum(['serial', 'network', 'icom-wlan', 'tci']),
+  connectionType: z.enum(['serial', 'network', 'icom-wlan', 'tci', 'rcforb']),
   /** 固件版本 (如果可获取) */
   firmwareVersion: z.string().optional(),
   /** 序列号 (如果可获取) */
