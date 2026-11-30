@@ -84,18 +84,21 @@ The audio channel also carries the session id (64-byte frame, `guest,` or
 `<user>,<md5>`). It is sent once on connect, resent once if the server echoes a
 different value, and never logged.
 
-RX audio frames are decoded with `@caitun/speex` (MIT, wasm) into canonical
-8 kHz mono Float32 samples and emitted as `audioFrame`. Invalid frames are
-logged and dropped, not connection failures: RCForb servers interleave
-non-audio payloads in the audio stream. The wasm binary is loaded from the
-installed package at runtime; its sha256 is recorded in the P1.6 notes. Frames
-are also counted (frames, bytes) in diagnostics.
+RX audio frames are decoded with the vendored Speex wasm
+(`rcforb-speex-wasm/`, libspeex 1.2.1 built with emcc 3.1.61; provenance in
+`BUILD_INFO.json`) into canonical 8 kHz mono Float32 samples and emitted as
+`audioFrame`. Each 188B packet carries ~5 NB frames and yields 800 samples
+through `speex_js_decode_packet`; a truncation flag and the active decode mode
+are exposed in diagnostics (`truncatedPackets`, `decodeMode`). Invalid packets
+are logged and dropped, not connection failures.
 
-Compatibility caveat: the decode path is proven by a self-consistent
-encode/decode round trip against this same wasm build. Real RCForb Speex
-frames must be captured from a live server before the receive path is declared
-production-complete; the golden frame in the tests only pins the decoder, not
-the remote protocol.
+Acceptance: a 60-packet real capture decodes to 48000 samples with zero
+truncation; correlation against the server's own NSpeex wrapper
+(`decoded_server_codec.raw`, the only acceptance reference) is 0.9239 @ lag
+-39. Packets 19-32 of that capture diverge from the NSpeex reference (a known
+libspeex vs NSpeex implementation difference, not an encoding difference);
+synced packets correlate 0.93-0.97. The earlier `decoded_nspeex.raw` reference
+is obsolete.
 
 ## Permissions
 

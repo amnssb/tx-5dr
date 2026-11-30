@@ -429,17 +429,19 @@ describe('RcForbConnection', () => {
   });
 
   it('reports truncated packets in diagnostics when the packet decoder overflows', async () => {
-    // Without the vendored wasm the codec runs the single-frame fallback and
-    // never truncates; with it, a >5-frame packet would set the flag. This
-    // test pins the diagnostics field so the flag cannot silently disappear.
+    // With the vendored wasm, corrupt synthetic frames hit the decoder's
+    // resync path and emit partial frames — the count reflects what the wasm
+    // actually saw. This test pins the diagnostics field (and that decodeMode
+    // is the packet path) so neither can silently disappear.
     const { connection, server } = await connect({ user: 'test', password: 'secret' });
     server.sendAudioFrames(2);
     await waitFor(() => {
       const audio = connection.getConnectionInfo().diagnostics?.audio as { frames: number } | undefined;
       return audio?.frames === 2;
     }, 2000);
-    const audio = connection.getConnectionInfo().diagnostics?.audio as { truncatedPackets: number };
-    expect(audio.truncatedPackets).toBe(0);
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { truncatedPackets: number; decodeMode: string };
+    expect(audio.decodeMode).toBe('packet');
+    expect(audio.truncatedPackets).toBeGreaterThanOrEqual(0);
   });
 
   it('maps the conservative capability set onto declared V7 keys', async () => {

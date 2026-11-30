@@ -11,7 +11,7 @@
     "./build-info.json": "./dist/generated/buildInfo.json"
   },
   "scripts": {
-    "build": "node ../../scripts/clean-paths.mjs dist && tsc",
+    "build": "node ../../scripts/clean-paths.mjs dist && tsc && node ../../scripts/copy-rcforb-wasm.mjs",
     "dev": "node ../../scripts/run-with-env.mjs --node-env=development tsx watch --watch-path=src --include='../builtin-plugins/dist/**/*.js' --include='../core/dist/**/*.js' src/index.ts",
     "dev:prof": "node ../../scripts/run-with-env.mjs --node-env=development tsx --prof src/index.ts",
     "dev:check-native": "tsx src/scripts/check-native-modules.ts",

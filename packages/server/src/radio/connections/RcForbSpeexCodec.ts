@@ -113,7 +113,7 @@ interface PacketModule {
   _free(ptr: number): void;
   _speex_js_decoder_create(sampleRate: number): number;
   _speex_js_decoder_destroy(handle: number): void;
-  speex_js_decode_packet(
+  _speex_js_decode_packet(
     state: number,
     data: number,
     len: number,
@@ -143,28 +143,37 @@ async function getPacketModule(): Promise<PacketModule | null> {
   if (cachedModule) return cachedModule;
   cachedModuleReady ??= (async () => {
     try {
-      // The vendored glue exports createSpeexModule with the same layout as
-      // @caitun's; it lives next to the vendored wasm once the build lands.
+      // The vendored glue lives next to the vendored wasm; build provenance is
+      // in BUILD_INFO.json next to it (speex 1.2.1, emcc 3.1.61).
       const require = createRequire(import.meta.url);
-      const gluePath = require.resolve('@tx5dr/rcforb-speex-wasm/speex-wasm.js');
-      const binary = await readFile(join(dirname(gluePath), 'speex-wasm.wasm'));
+      const gluePath = require.resolve('./rcforb-speex-wasm/speex-rcforb.js');
+      const binary = await readFile(join(dirname(gluePath), 'speex-rcforb.wasm'));
       const module = (await import(gluePath)) as unknown as {
         default: SpeexModuleFactory;
       };
       const mod = (await module.default({
         instantiateWasm: (imports, onSuccess) => {
-          void WebAssembly.instantiate(binary as unknown as BufferSource, imports as WebAssembly.Imports)
-            .then((output) => onSuccess(output.instance as { exports: Record<string, unknown> }))
-            .catch((error: unknown) => logger.error('Vendored Speex wasm instantiation failed', error));
-          return {};
+          // The glue's createWasm returns whatever this callback returns and
+          // uses that as wasmExports — returning {} loses the exports. Return
+          // receiveInstance's result (the exports object) instead.
+          return WebAssembly.instantiate(binary as unknown as BufferSource, imports as WebAssembly.Imports)
+            .then((output) => onSuccess(output.instance as { exports: Record<string, unknown> }) as unknown as PacketModule)
+            .catch((error: unknown) => {
+              logger.error('Vendored Speex wasm instantiation failed', error);
+              return undefined;
+            });
         },
       } as Parameters<SpeexModuleFactory>[0])) as unknown as PacketModule;
-      if (typeof mod.speex_js_decode_packet !== 'function') throw new Error('vendored wasm lacks the packet export');
+      // The vendored glue exposes exports with the Emscripten "_"-prefixed
+      // names (Module["_speex_js_decode_packet"]) via LEGACY_EXPORT_ALIASES.
+      const packetExport = (mod as unknown as Record<string, unknown>)['_speex_js_decode_packet']
+        ?? (mod as unknown as Record<string, unknown>)['speex_js_decode_packet'];
+      if (typeof packetExport !== 'function') throw new Error('vendored wasm lacks the packet export');
       logger.info(`Vendored Speex wasm ready (${RC_FORB_SAMPLE_RATE} Hz)`);
       cachedModule = mod;
       return mod;
     } catch (error) {
-      logger.info('Vendored Speex wasm not available; using single-frame fallback');
+      logger.warn('Vendored Speex wasm not available; using single-frame fallback', error);
       return null;
     }
   })();
@@ -191,7 +200,7 @@ export async function createSpeexPacketDecoder(): Promise<SpeexPacketDecoderSess
         const dataPtr = mod._malloc(payload.length);
         try {
           new Uint8Array(mod.HEAP16.buffer).set(payload, dataPtr);
-          const count = mod.speex_js_decode_packet(handle, dataPtr, payload.length, outPtr, PACKET_MAX_SAMPLES, truncatedPtr);
+          const count = mod._speex_js_decode_packet(handle, dataPtr, payload.length, outPtr, PACKET_MAX_SAMPLES, truncatedPtr);
           const truncated = mod.HEAP32[truncatedPtr >> 2] !== 0;
           const samples = new Float32Array(count);
           for (let i = 0; i < count; i++) samples[i] = mod.HEAP16[(outPtr >> 1) + i] / 32768;

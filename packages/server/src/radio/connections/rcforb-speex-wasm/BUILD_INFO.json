@@ -1,0 +1,30 @@
+{
+  "speexVersion": "1.2.1",
+  "speexUrl": "https://downloads.xiph.org/releases/speex/speex-1.2.1.tar.gz",
+  "speexTarballSha256": "4b44d4f2b38a370a2d98a78329fefc56a0cf93d1c1be70029217baae6628feea",
+  "emcc": "3.1.61 (manual build: configure --host=wasm32-unknown-emscripten --disable-dependency-tracking; LD=wasm-ld AR=emar NM=llvm-nm RANLIB=llvm-ranlib; sources compiled with -msse -msimd128; window.c provides lag_window/lpc_window)",
+  "builtAtUtc": "2026-11-30T10:45:42Z",
+  "exports": [
+    "_malloc",
+    "_free",
+    "_speex_js_decoder_create",
+    "_speex_js_decoder_frame_size",
+    "_speex_js_decoder_destroy",
+    "_speex_js_decode",
+    "_speex_js_decode_packet",
+    "_speex_js_bits_remaining",
+    "_speex_js_decode_debug",
+    "_speex_js_encoder_create",
+    "_speex_js_encoder_frame_size",
+    "_speex_js_encoder_destroy",
+    "_speex_js_encode"
+  ],
+  "files": {
+    "speex-rcforb.js": {
+      "sha256": "45af91f7fd574258230d376741894af2c5722327e7f4294f205db6fe63781ea5"
+    },
+    "speex-rcforb.wasm": {
+      "sha256": "4858930087852a4aa6e11760846bd5fe5d27477472f07160a30fd5f5241a2c2f"
+    }
+  }
+}
