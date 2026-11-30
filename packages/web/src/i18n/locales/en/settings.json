@@ -314,6 +314,13 @@
     "tciTitle": "TCI / SunSDR Radio",
     "tciDesc": "Connect to ExpertSDR, Thetis, or AetherSDR through a dialect-aware TCI WebSocket.",
     "modeTci": "TCI / SunSDR",
+    "modeRcforb": "RCForb",
+    "rcforbTitle": "RCForb Remote Station",
+    "rcforbDesc": "Connect to a remote station through the RCForb (RemoteHams) protocol.",
+    "rcforbAudioPort": "Audio Port",
+    "rcforbProtocol": "Protocol",
+    "rcforbHint": "Audio and PTT use the remote RCForb channel; the local sound card is not used as radio audio.",
+    "passwordStoredPlaceholder": "Saved; leave blank to keep it",
     "tciReceiver": "Receiver",
     "tciTrx": "TRX",
     "tciVfo": "VFO",
@@ -418,7 +425,9 @@
     "icomWlan": "ICOM WLAN",
     "icomWlanDesc": "Connect ICOM radio via Wi-Fi",
     "tci": "TCI / SunSDR",
-    "tciDesc": "ExpertSDR / SunSDR TCI WebSocket"
+    "tciDesc": "ExpertSDR / SunSDR TCI WebSocket",
+    "rcforb": "RCForb Remote",
+    "rcforbDesc": "Connect to an RCForb (RemoteHams) remote station"
   },
   "common": {
     "error": "Error",

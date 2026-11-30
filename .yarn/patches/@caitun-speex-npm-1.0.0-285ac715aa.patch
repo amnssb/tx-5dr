@@ -1,0 +1,18 @@
+diff --git a/package.json b/package.json
+index 240ced507e1e4a0797751bc209424749e13b7925..546cf685cc7e2af7fbc5655b4ff3e42a28d3feeb 100644
+--- a/package.json
++++ b/package.json
+@@ -43,5 +43,12 @@
+     "registry": "https://registry.npmjs.org",
+     "access": "public",
+     "provenance": true
++  },
++  "typesVersions": {
++    "*": {
++      "*": [
++        "./dist/index.d.ts"
++      ]
++    }
+   }
+ }
+\ No newline at end of file

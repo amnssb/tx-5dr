@@ -46,6 +46,8 @@ function isRedactedProfile(profile: RadioProfile): boolean {
       return !profile.radio.icomWlan;
     case 'tci':
       return !profile.radio.tci;
+    case 'rcforb':
+      return !profile.radio.rcforb;
     default:
       return false;
   }
@@ -233,6 +235,9 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
       case 'tci': return config.tci?.host && config.tci?.port
         ? `TCI / SunSDR | ${config.tci.host}:${config.tci.port}`
         : 'TCI / SunSDR';
+      case 'rcforb': return config.rcforb?.host && config.rcforb?.port
+        ? `RCForb | ${config.rcforb.host}:${config.rcforb.port}`
+        : 'RCForb';
       default: return t('profileModal.unknownType');
     }
   };
@@ -262,7 +267,10 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
     if (!canManageProfiles || isRedactedProfile(profile)) return;
     setEditName(profile.name);
     setEditDescription(profile.description || '');
-    setEditRadioConfig(profile.radio);
+    // Never prefill stored credentials; leaving the field blank keeps the saved password.
+    setEditRadioConfig(profile.radio.type === 'rcforb' && profile.radio.rcforb
+      ? { ...profile.radio, rcforb: { ...profile.radio.rcforb, password: undefined } }
+      : profile.radio);
     setEditAudioConfig(profile.audio);
     setEditingProfileId(profile.id);
     autoAudioAppliedRef.current = profile.radio.serial?.rigModel ?? null;
@@ -286,11 +294,18 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
     setIsSaving(true);
     try {
       const audioConfigToSave = audioSettingsRef.current?.getSettings() ?? editAudioConfig;
+      // A blank password means "keep the stored one"; the server backfills it.
+      const radioConfigToSave = editRadioConfig.type === 'rcforb' && editRadioConfig.rcforb
+        ? {
+            ...editRadioConfig,
+            rcforb: { ...editRadioConfig.rcforb, password: editRadioConfig.rcforb.password || undefined },
+          }
+        : editRadioConfig;
       let savedProfileId: string | null = null;
       if (mode === 'create') {
         const result = await api.createProfile({
           name: editName.trim(),
-          radio: editRadioConfig,
+          radio: radioConfigToSave,
           audio: audioConfigToSave,
           description: editDescription.trim() || undefined,
         });
@@ -299,7 +314,7 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
       } else if (mode === 'edit' && editingProfileId) {
         const result = await api.updateProfile(editingProfileId, {
           name: editName.trim(),
-          radio: editRadioConfig,
+          radio: radioConfigToSave,
           audio: audioConfigToSave,
           description: editDescription.trim() || undefined,
         });

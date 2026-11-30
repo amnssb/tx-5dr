@@ -312,6 +312,13 @@
     "tciTitle": "TCI / SunSDR 無線機",
     "tciDesc": "方言を自動認識する TCI WebSocket で ExpertSDR、Thetis、AetherSDR に接続します。",
     "modeTci": "TCI / SunSDR",
+    "modeRcforb": "RCForb",
+    "rcforbTitle": "RCForb リモート局",
+    "rcforbDesc": "RCForb (RemoteHams) プロトコルでリモート局に接続します。",
+    "rcforbAudioPort": "音声ポート",
+    "rcforbProtocol": "プロトコル",
+    "rcforbHint": "音声と PTT はリモート RCForb チャネルを使用し、ローカルサウンドカードを無線機音声として使用しません。",
+    "passwordStoredPlaceholder": "保存済み。空欄のままにすると維持されます",
     "tciReceiver": "レシーバー",
     "tciTrx": "TRX",
     "tciVfo": "VFO",
@@ -418,7 +425,9 @@
     "icomWlan": "ICOM WLAN",
     "icomWlanDesc": "Wi-Fi経由でICOM無線に接続する",
     "tci": "TCI / SunSDR",
-    "tciDesc": "ExpertSDR / SunSDR TCI WebSocket"
+    "tciDesc": "ExpertSDR / SunSDR TCI WebSocket",
+    "rcforb": "RCForb リモート",
+    "rcforbDesc": "RCForb (RemoteHams) リモート局に接続"
   },
   "common": {
     "error": "エラー",

@@ -84,10 +84,21 @@ The audio channel also carries the session id (64-byte frame, `guest,` or
 `<user>,<md5>`). It is sent once on connect, resent once if the server echoes a
 different value, and never logged.
 
-RX audio frames are received and counted (frames, bytes, min/max in diagnostics)
-but are not decoded yet: V7 uses Speex at 8 kHz and TX-5DR's audio contract
-expects Float32 PCM. Wiring a decoder is a separate dependency decision; until
-then no `audioFrame` events are emitted for RCForb.
+RX audio frames are decoded with the vendored Speex wasm
+(`rcforb-speex-wasm/`, libspeex 1.2.1 built with emcc 3.1.61; provenance in
+`BUILD_INFO.json`) into canonical 8 kHz mono Float32 samples and emitted as
+`audioFrame`. Each 188B packet carries ~5 NB frames and yields 800 samples
+through `speex_js_decode_packet`; a truncation flag and the active decode mode
+are exposed in diagnostics (`truncatedPackets`, `decodeMode`). Invalid packets
+are logged and dropped, not connection failures.
+
+Acceptance: a 60-packet real capture decodes to 48000 samples with zero
+truncation; correlation against the server's own NSpeex wrapper
+(`decoded_server_codec.raw`, the only acceptance reference) is 0.9239 @ lag
+-39. Packets 19-32 of that capture diverge from the NSpeex reference (a known
+libspeex vs NSpeex implementation difference, not an encoding difference);
+synced packets correlate 0.93-0.97. The earlier `decoded_nspeex.raw` reference
+is obsolete.
 
 ## Permissions
 

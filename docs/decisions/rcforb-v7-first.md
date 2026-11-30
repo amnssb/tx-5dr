@@ -34,9 +34,11 @@ that generation remain in use. V10 has been validated against a mock so far.
   store a password equivalent and the UI/docs must say so.
 - Speex audio quality is sufficient for control and receive; digital-mode
   transmit quality is unproven.
-- V7 receive audio is Speex at 8 kHz. Frames are received and counted from P1,
-  but decoding into TX-5DR's Float32 audio contract needs a Speex decoder
-  dependency that has not been chosen yet.
+- V7 receive audio decoding uses the vendored Speex wasm (libspeex 1.2.1 +
+  packet export, see `rcforb-speex-wasm/BUILD_INFO.json`). A 60-packet real
+  capture decodes to 48000 samples with zero truncation; correlation against
+  the server's own NSpeex decoder is 0.9239 (packets 19-32 diverge — a known
+  NSpeex vs libspeex implementation difference).
 
 ## Scope of the first phase (P0)
 

@@ -13,7 +13,7 @@ import {
   Progress
 } from '@heroui/react';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { faArrowRight, faArrowLeft, faCheck, faWifi, faPlug, faBan, faSatelliteDish, faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
+import { faArrowRight, faArrowLeft, faCheck, faWifi, faPlug, faBan, faSatelliteDish, faServer, faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
 import { addToast } from '@heroui/toast';
 import { api } from '@tx5dr/core';
 import type { HamlibConfig, AudioDeviceSettings as AudioDeviceSettingsType, SupportedRig } from '@tx5dr/contracts';
@@ -26,7 +26,7 @@ interface ProfileSetupOverlayProps {
   isOpen: boolean;
 }
 
-type RadioType = 'none' | 'network' | 'serial' | 'icom-wlan' | 'tci';
+type RadioType = 'none' | 'network' | 'serial' | 'icom-wlan' | 'tci' | 'rcforb';
 
 export function ProfileSetupOverlay({ isOpen }: ProfileSetupOverlayProps) {
   const { t } = useTranslation();
@@ -36,6 +36,7 @@ export function ProfileSetupOverlay({ isOpen }: ProfileSetupOverlayProps) {
     { type: 'network' as RadioType, icon: faSatelliteDish, title: t('settings:radioType.network'), description: t('settings:radioType.networkDesc') },
     { type: 'icom-wlan' as RadioType, icon: faWifi, title: t('settings:radioType.icomWlan'), description: t('settings:radioType.icomWlanDesc') },
     { type: 'tci' as RadioType, icon: faTowerBroadcast, title: t('settings:radioType.tci'), description: t('settings:radioType.tciDesc') },
+    { type: 'rcforb' as RadioType, icon: faServer, title: t('settings:radioType.rcforb'), description: t('settings:radioType.rcforbDesc') },
   ], [t]);
   const [step, setStep] = useState(0); // 0=选类型, 1=填配置, 2=选音频, 3=命名
   const [selectedType, setSelectedType] = useState<RadioType | null>(null);
@@ -106,6 +107,9 @@ export function ProfileSetupOverlay({ isOpen }: ProfileSetupOverlayProps) {
       type,
       ...(type === 'tci' && {
         tci: { host: '127.0.0.1', port: 40001, receiver: 0, trx: 0, vfo: 0, audioEnabled: true, audioSampleRate: 12000 },
+      }),
+      ...(type === 'rcforb' && {
+        rcforb: { host: '', port: 4525, audioPort: 4524, protocol: 'auto', user: '', password: '' },
       }),
     });
     autoAudioAppliedRef.current = null;
@@ -189,6 +193,7 @@ export function ProfileSetupOverlay({ isOpen }: ProfileSetupOverlayProps) {
     switch (selectedType) {
       case 'icom-wlan': return 'ICOM WLAN';
       case 'tci': return 'TCI / SunSDR';
+      case 'rcforb': return 'RCForb';
       case 'network': return t('settings:radioType.network');
       case 'serial': return t('settings:radioType.serial');
       case 'none': return t('settings:radioType.none');

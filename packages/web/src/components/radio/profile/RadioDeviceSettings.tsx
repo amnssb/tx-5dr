@@ -433,6 +433,21 @@ export const RadioDeviceSettings = forwardRef<RadioDeviceSettingsRef, RadioDevic
     });
   };
 
+  const updateRcForbConfig = (updates: Partial<NonNullable<HamlibConfig['rcforb']>>) => {
+    updateConfig({
+      rcforb: {
+        host: '',
+        port: 4525,
+        audioPort: 4524,
+        protocol: 'auto',
+        user: '',
+        password: '',
+        ...config.rcforb,
+        ...updates,
+      },
+    });
+  };
+
   const updateSpectrumConfig = (speed?: number) => {
     setConfig((prev) => {
       const nextSpectrum = speed === undefined ? undefined : { ...(prev.spectrum || {}), speed };
@@ -933,6 +948,20 @@ export const RadioDeviceSettings = forwardRef<RadioDeviceSettingsRef, RadioDevic
             vfo: 0,
             audioEnabled: true,
             audioSampleRate: 12000,
+          },
+        });
+        return;
+      }
+      if (type === 'rcforb') {
+        updateConfig({
+          type,
+          rcforb: config.rcforb ?? {
+            host: '',
+            port: 4525,
+            audioPort: 4524,
+            protocol: 'auto',
+            user: '',
+            password: '',
           },
         });
         return;
@@ -1720,6 +1749,95 @@ export const RadioDeviceSettings = forwardRef<RadioDeviceSettingsRef, RadioDevic
               </CardBody>
             </Card>
           );
+        case 'rcforb':
+          return (
+            <Card shadow="none" radius="lg" classNames={{ base: "border border-divider bg-content1" }}>
+              <CardBody className="space-y-4 p-4">
+                <h4 className="font-semibold text-default-900">{t('radio.rcforbTitle')}</h4>
+                <p className="text-sm text-default-600">{t('radio.rcforbDesc')}</p>
+                <Divider />
+                <div className="space-y-4">
+                  <Input
+                    label={t('radio.host')}
+                    placeholder="rcforb.example.com"
+                    value={config.rcforb?.host || ''}
+                    onChange={e => updateRcForbConfig({ host: e.target.value.trim() })}
+                  />
+                  <Input
+                    label={t('radio.port')}
+                    placeholder="4525"
+                    type="number"
+                    value={String(config.rcforb?.port ?? '')}
+                    onChange={e => updateRcForbConfig({ port: Number(e.target.value) })}
+                  />
+                  <Input
+                    label={t('radio.rcforbAudioPort')}
+                    placeholder="4524"
+                    type="number"
+                    value={String(config.rcforb?.audioPort ?? '')}
+                    onChange={e => updateRcForbConfig({ audioPort: Number(e.target.value) })}
+                  />
+                  <Select
+                    label={t('radio.rcforbProtocol')}
+                    selectedKeys={[config.rcforb?.protocol ?? 'auto']}
+                    onSelectionChange={keys => {
+                      const protocol = String(Array.from(keys)[0] ?? 'auto') as NonNullable<HamlibConfig['rcforb']>['protocol'];
+                      updateRcForbConfig({ protocol });
+                    }}
+                    variant="flat"
+                  >
+                    {[
+                      ['auto', 'Auto'],
+                      ['v7', 'V7'],
+                    ].map(([key, label]) => <SelectItem key={key} textValue={label}>{label}</SelectItem>)}
+                  </Select>
+                  <Input
+                    label={t('radio.username')}
+                    placeholder={t('radio.username')}
+                    autoComplete="off"
+                    value={config.rcforb?.user || ''}
+                    onChange={e => updateRcForbConfig({ user: e.target.value })}
+                  />
+                  <Input
+                    label={t('radio.password')}
+                    placeholder={config.rcforb?.password === undefined
+                      ? t('radio.passwordStoredPlaceholder')
+                      : t('radio.password')}
+                    type="password"
+                    autoComplete="new-password"
+                    value={config.rcforb?.password ?? ''}
+                    onChange={e => updateRcForbConfig({ password: e.target.value })}
+                  />
+                  <Divider />
+                  <div className="flex gap-2">
+                    <Button
+                      size="sm"
+                      variant="flat"
+                      color="primary"
+                      onPress={handleTestConnection}
+                      isLoading={isTestingConnection}
+                      isDisabled={!config.rcforb?.host || !config.rcforb?.port || isTestingPTT}
+                    >
+                      {isTestingConnection ? t('radio.testingConnection') : t('radio.testConnection')}
+                    </Button>
+                  </div>
+                  {testResult && (
+                    <Chip
+                      color={testResult.type === 'success' ? 'success' : 'danger'}
+                      variant="flat"
+                      className="w-full"
+                    >
+                      {testResult.message}
+                    </Chip>
+                  )}
+                  <div className="text-xs text-default-400 space-y-1 bg-default-50 p-3 rounded-lg">
+                    <p className="font-medium">💡 {t('radio.usageTips')}</p>
+                    <p>• {t('radio.rcforbHint')}</p>
+                  </div>
+                </div>
+              </CardBody>
+            </Card>
+          );
         case 'icom-wlan':
           return (
             <Card shadow="none" radius="lg" classNames={{ base: "border border-divider bg-content1" }}>
@@ -1954,6 +2072,7 @@ export const RadioDeviceSettings = forwardRef<RadioDeviceSettingsRef, RadioDevic
             <Tab key="network" title={`🌐 ${t('radio.modeNetwork')}`} />
             <Tab key="icom-wlan" title={`📡 ${t('radio.modeIcomWlan')}`} />
             <Tab key="tci" title={`🛰️ ${t('radio.modeTci')}`} />
+            <Tab key="rcforb" title={`🖥️ ${t('radio.modeRcforb')}`} />
           </Tabs>
         </div>
 

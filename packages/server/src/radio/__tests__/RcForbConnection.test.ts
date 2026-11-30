@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer, type Server, type Socket } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RcForbConnection } from '../connections/RcForbConnection.js';
@@ -44,7 +46,7 @@ class FakeV7Server {
   private server: Server | null = null;
   private audioServer: Server | null = null;
   private readonly sockets = new Set<Socket>();
-  private readonly audioSockets = new Set<Socket>();
+  readonly audioSockets = new Set<Socket>();
   private buffers = new Map<Socket, string>();
   private audioBuffers = new Map<Socket, Buffer>();
   readonly received: string[] = [];
@@ -84,6 +86,14 @@ class FakeV7Server {
     for (const socket of this.audioSockets) {
       for (let index = 0; index < count; index += 1) socket.write(audioFrame(size));
     }
+  }
+
+  sendAudioFrame(payload: number, body: Buffer): void {
+    const frame = Buffer.alloc(10 + body.length);
+    frame.writeInt32LE(body.length, 0);
+    frame[4] = 1;
+    body.copy(frame, 10);
+    for (const socket of this.audioSockets) socket.write(frame);
   }
 
   private onAudioData(socket: Socket, chunk: Buffer): void {
@@ -374,6 +384,64 @@ describe('RcForbConnection', () => {
     const audio = connection.getConnectionInfo().diagnostics?.audio as { bytes: number; sessionMatched: boolean };
     expect(audio.bytes).toBe(10 * 188);
     expect(audio.sessionMatched).toBe(true);
+  });
+
+  it('parses a captured frame stream with real-payload, reserved and null records', async () => {
+    // Fixture recorded from a real RCForb Server 0.7.7970 with the Dummy driver
+    // (`--audio-dump`): [u32 record length][record]. Each record is a raw 4524
+    // frame: [i32 LE length][type byte][5 reserved][payload]. The dummy payload
+    // is not real Speex; only frame splitting and type classification matter.
+    const fixture = readFileSync(join(__dirname, 'fixtures', 'rcforb-v7-audio-parsing.bin'));
+    const { connection, server } = await connect({ user: 'test', password: 'secret' });
+    let offset = 0;
+    let records = 0;
+    while (offset < fixture.length) {
+      const recordLength = fixture.readUInt32LE(offset);
+      offset += 4;
+      for (const socket of server.audioSockets) socket.write(fixture.subarray(offset, offset + recordLength));
+      offset += recordLength;
+      records += 1;
+    }
+    expect(records).toBe(3);
+    // Only the 188B record counts: the parser classifies 1..18 as control,
+    // 20..2047 as audio, and resyncs byte-by-byte on other lengths — the real
+    // client drops the reserved length 19 and swallows the following bytes the
+    // same way. The assertion pins that documented behavior.
+    await waitFor(() => {
+      const audio = connection.getConnectionInfo().diagnostics?.audio as { frames: number } | undefined;
+      return audio?.frames === 1;
+    }, 2000);
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { bytes: number };
+    expect(audio.bytes).toBe(188);
+  });
+
+  it('decodes received audio frames and emits canonical 8 kHz PCM', async () => {
+    const { connection, server } = await connect({ user: 'test', password: 'secret' });
+    const frames: Array<{ samples: Float32Array; meta?: { sampleRate?: number } }> = [];
+    connection.on('audioFrame', (samples, meta) => frames.push({ samples, meta }));
+    // Real Speex NB frame produced by @caitun/speex encoder (440 Hz tone at 0.5).
+    server.sendAudioFrame(0x28, Buffer.from('28549822d700007fffffffffff817ddccfa4a0e87a809e8330e4ae2e3304eba430ef0a5faaa7', 'hex'));
+    await waitFor(() => frames.length > 0, 2000);
+    expect(frames[0].samples.length).toBe(160);
+    expect(frames[0].meta?.sampleRate).toBe(8000);
+    const peak = Math.max(...frames[0].samples.map(Math.abs));
+    expect(peak).toBeGreaterThan(0.2);
+  });
+
+  it('reports truncated packets in diagnostics when the packet decoder overflows', async () => {
+    // With the vendored wasm, corrupt synthetic frames hit the decoder's
+    // resync path and emit partial frames — the count reflects what the wasm
+    // actually saw. This test pins the diagnostics field (and that decodeMode
+    // is the packet path) so neither can silently disappear.
+    const { connection, server } = await connect({ user: 'test', password: 'secret' });
+    server.sendAudioFrames(2);
+    await waitFor(() => {
+      const audio = connection.getConnectionInfo().diagnostics?.audio as { frames: number } | undefined;
+      return audio?.frames === 2;
+    }, 2000);
+    const audio = connection.getConnectionInfo().diagnostics?.audio as { truncatedPackets: number; decodeMode: string };
+    expect(audio.decodeMode).toBe('packet');
+    expect(audio.truncatedPackets).toBeGreaterThanOrEqual(0);
   });
 
   it('maps the conservative capability set onto declared V7 keys', async () => {

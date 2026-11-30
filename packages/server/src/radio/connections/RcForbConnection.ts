@@ -38,6 +38,7 @@ import { buildLevelMeterReading } from './meterUtils.js';
 import { createRcForbCapabilityBindings } from '../capabilities/rcforb-bindings.js';
 import type { RadioCapabilityBindings } from '../capabilities/types.js';
 import { RcForbAudioChannel } from './RcForbAudioChannel.js';
+import { createSpeexPacketDecoder, RC_FORB_AUDIO_SAMPLE_RATE, type SpeexPacketDecoderSession } from './RcForbSpeexCodec.js';
 
 const logger = createLogger('RcForbConnection');
 
@@ -109,8 +110,10 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   private sawStatePosted = false;
 
   private audio: RcForbAudioChannel | null = null;
+  private speexSession: SpeexPacketDecoderSession | null = null;
   private audioSessionMatched = false;
   private audioFrames = 0;
+  private truncatedPackets = 0;
   private audioBytes = 0;
   private controlOn = 0;
   private controlOff = 0;
@@ -356,6 +359,8 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
           controlOff: this.controlOff,
           lease: this.lease,
           txAudioReady: this.isTxAudioReady(),
+          truncatedPackets: this.truncatedPackets,
+          decodeMode: this.speexSession?.mode ?? 'unavailable',
         },
       },
     };
@@ -434,6 +439,14 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
     const session = cfg.user && cfg.password
       ? `${cfg.user.toLowerCase()},${createHash('md5').update(cfg.password, 'utf8').digest('hex')}`
       : 'guest,';
+    // One decoder session per audio channel: the wasm handle carries SpeexBits
+    // state and must not be shared across channels or reused after close.
+    try {
+      this.speexSession = await createSpeexPacketDecoder();
+    } catch (error) {
+      this.speexSession = null;
+      logger.warn('RCForb Speex decoder session failed to start', error);
+    }
     const channel = new RcForbAudioChannel();
     channel.on('control', (type) => this.handleControlFrame(type));
     channel.on('audio', (payload) => this.handleAudioFrame(payload));
@@ -463,6 +476,8 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
     this.audio = null;
     audio?.removeAllListeners();
     audio?.close();
+    this.speexSession?.destroy();
+    this.speexSession = null;
     this.abortLease();
   }
 
@@ -490,9 +505,13 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   }
 
   private handleAudioFrame(payload: Buffer): void {
-    // Speex decoding is not wired yet; frames are counted for diagnostics only.
     this.audioFrames += 1;
     this.audioBytes += payload.length;
+    if (!this.speexSession) return;
+    const result = this.speexSession.decode(payload);
+    if (!result) return;
+    if (result.truncated) this.truncatedPackets += 1;
+    this.emit('audioFrame', result.samples, { sampleRate: RC_FORB_AUDIO_SAMPLE_RATE, channels: 1 });
   }
 
   private async keyUp(): Promise<void> {
