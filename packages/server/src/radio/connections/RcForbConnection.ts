@@ -15,6 +15,7 @@
 
 import { EventEmitter } from 'eventemitter3';
 import { connect as createSocket, type Socket } from 'node:net';
+import { createSocket as createUdpSocket, type Socket as UdpSocket } from 'node:dgram';
 import { createHash } from 'node:crypto';
 import type { MeterCapabilities, RcForbConfig } from '@tx5dr/contracts';
 import {
@@ -52,6 +53,108 @@ const LEASE_TIMEOUT_MS = 2_500;
 const RELEASE_TIMEOUT_MS = 1_000;
 
 const DEFAULT_V7_MODES = ['AM', 'FM', 'USB', 'LSB', 'CW', 'PKT', 'RTTY'];
+
+/**
+ * P3 probe-and-fallback skeleton (architecture doc Transports section).
+ *
+ * The V10 transport (UDP + Opus) is not implemented and no known V10 server
+ * exists yet, so `protocol: 'auto'` only needs to answer one question: does a
+ * UDP V10 endpoint answer at `host:port`? V7 users are not affected: only
+ * `auto` pays the probe, and `v7` connects with zero added latency.
+ *
+ * RCForb V10 answers `0xFD` USERIN with at least one `0x00` heartbeat datagram,
+ * so any datagram inside this window counts as a V10 response. The window
+ * stays short (750 ms) to keep the fallback to V7 quick on silent servers.
+ */
+export const V10_PROBE_TIMEOUT_MS = 750;
+const V10_PROBE_SEND_COUNT = 3;
+const V10_PROBE_SEND_INTERVAL_MS = 10;
+const V10_USERIN = 0xfd;
+
+interface V10ProbeResult {
+  responded: boolean;
+  elapsedMs: number;
+}
+
+/**
+ * Probe `host:port` for a V10 (UDP/Opus) endpoint. Sends `0xFD` USERIN three
+ * times 10 ms apart and treats any datagram within `timeoutMs` as a response.
+ *
+ * The probe is best effort and never throws: connection errors (including
+ * ECONNREFUSED from ICMP port-unreachable), send failures and silence all
+ * resolve `{ responded: false, elapsedMs }` so V7 fallback is never interrupted.
+ * The socket is always closed before resolving.
+ */
+function probeV10Endpoint(
+  host: string,
+  port: number,
+  timeoutMs: number = V10_PROBE_TIMEOUT_MS,
+): Promise<V10ProbeResult> {
+  const startedAt = Date.now();
+  return new Promise<V10ProbeResult>((resolve) => {
+    let settled = false;
+    let socket: UdpSocket | null = null;
+    let sendTimer: NodeJS.Timeout | null = null;
+    let deadline: NodeJS.Timeout | null = null;
+
+    const finish = (responded: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (sendTimer) clearInterval(sendTimer);
+      if (deadline) clearTimeout(deadline);
+      const sock = socket;
+      socket = null;
+      if (sock) {
+        sock.removeAllListeners();
+        try {
+          sock.close();
+        } catch {
+          // Not bound yet or already closed; the probe outcome is unchanged.
+        }
+      }
+      resolve({ responded, elapsedMs: Date.now() - startedAt });
+    };
+
+    try {
+      socket = createUdpSocket('udp4');
+    } catch {
+      finish(false);
+      return;
+    }
+
+    const udp = socket;
+    udp.on('message', () => finish(true));
+    udp.on('error', () => finish(false));
+    udp.on('connect', () => {
+      let sent = 0;
+      const sendUserIn = () => {
+        if (settled) return;
+        if (sent >= V10_PROBE_SEND_COUNT) {
+          if (sendTimer) clearInterval(sendTimer);
+          sendTimer = null;
+          return;
+        }
+        sent += 1;
+        try {
+          udp.send(Buffer.from([V10_USERIN]), (error) => {
+            if (error) finish(false);
+          });
+        } catch {
+          finish(false);
+        }
+      };
+      sendUserIn();
+      sendTimer = setInterval(sendUserIn, V10_PROBE_SEND_INTERVAL_MS);
+    });
+
+    deadline = setTimeout(() => finish(false), timeoutMs);
+    try {
+      udp.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
 
 type KeyKind = 'button' | 'dropdown' | 'slider' | 'list' | 'range' | 'status' | 'message' | 'meter';
 
@@ -126,6 +229,11 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   private releaseWaiter: (() => void) | null = null;
   private loginWaiter: { resolve: (result: 'ok' | 'auth-failed') => void; timer: NodeJS.Timeout } | null = null;
   private capabilities: RadioCapabilityBindings | null = null;
+  private v10Probe: { attempted: boolean; responded: boolean; elapsedMs: number | null } = {
+    attempted: false,
+    responded: false,
+    elapsedMs: null,
+  };
 
   getType(): RadioConnectionType {
     return RadioConnectionType.RCFORB;
@@ -158,9 +266,34 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
 
     this.config = cfg;
     this.closing = false;
+    this.v10Probe = { attempted: false, responded: false, elapsedMs: null };
     this.setState(RadioConnectionState.CONNECTING);
 
     try {
+      const protocol = cfg.protocol ?? 'auto';
+      if (protocol === 'v10') {
+        // Explicit V10 is not probed: the transport itself is missing.
+        throw new RadioError({
+          code: RadioErrorCode.INVALID_CONFIG,
+          message: 'RCForb V10 (UDP/Opus) transport is not implemented; use protocol v7 or auto',
+          userMessageKey: 'radio:error.rcforbProtocolUnknown',
+          context: { protocol: 'v10' },
+        });
+      }
+      if (protocol === 'auto') {
+        // P3 skeleton: probe V10 first, fall back to V7 on silence.
+        const probe = await probeV10Endpoint(cfg.host, cfg.port);
+        this.v10Probe = { attempted: true, responded: probe.responded, elapsedMs: probe.elapsedMs };
+        if (probe.responded) {
+          throw new RadioError({
+            code: RadioErrorCode.INVALID_CONFIG,
+            message: 'RCForb V10 endpoint detected on UDP, but the V10 transport is not implemented',
+            userMessageKey: 'radio:error.rcforbProtocolUnknown',
+            context: { protocol: 'v10', probeMs: probe.elapsedMs },
+          });
+        }
+      }
+
       await this.openSocket(cfg.host, cfg.port);
       this.lastRxAt = Date.now();
       this.socket!.on('data', (chunk: Buffer) => this.onData(chunk));
@@ -343,6 +476,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
         : { type: 'rcforb' },
       diagnostics: {
         protocol: 'v7',
+        v10Probe: { ...this.v10Probe },
         serverId: this.serverId,
         serverVersion: this.serverVersion,
         radioName: this.radioName,
