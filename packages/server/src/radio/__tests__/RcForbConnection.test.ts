@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type Server, type Socket } from 'node:net';
+import { createSocket as createUdpSocket, type Socket as UdpSocket } from 'node:dgram';
 import { afterEach, describe, expect, it } from 'vitest';
-import { RcForbConnection } from '../connections/RcForbConnection.js';
+import { RcForbConnection, V10_PROBE_TIMEOUT_MS } from '../connections/RcForbConnection.js';
 import { RadioConnectionState, RadioConnectionType, type MeterData } from '../connections/IRadioConnection.js';
 import { RadioError, RadioErrorCode } from '../../utils/errors/RadioError.js';
 
@@ -45,12 +46,15 @@ function audioFrame(size = 188): Buffer {
 class FakeV7Server {
   private server: Server | null = null;
   private audioServer: Server | null = null;
+  private udpV10: UdpSocket | null = null;
   private readonly sockets = new Set<Socket>();
   readonly audioSockets = new Set<Socket>();
   private buffers = new Map<Socket, string>();
   private audioBuffers = new Map<Socket, Buffer>();
   readonly received: string[] = [];
   readonly sessionIds: string[] = [];
+  /** Every datagram the optional fake V10 endpoint received (probe USERINs). */
+  readonly v10Received: Buffer[] = [];
   authMode: 'ok' | 'reject' = 'ok';
   pttGrantMode: 'frame' | 'none' = 'frame';
   port = 0;
@@ -80,6 +84,32 @@ class FakeV7Server {
 
   sendControl(type: number): void {
     for (const socket of this.audioSockets) socket.write(controlFrame(type));
+  }
+
+  /**
+   * Bind a fake V10 endpoint on the same numeric port as the V7 control server
+   * (TCP and UDP ports are independent). It answers a `0xFD` USERIN with a
+   * single `0x00` heartbeat datagram, matching observed V10 servers.
+   */
+  async startV10(): Promise<number> {
+    const udp = createUdpSocket('udp4');
+    this.udpV10 = udp;
+    udp.on('message', (message, remote) => {
+      this.v10Received.push(Buffer.from(message));
+      if (message.length > 0 && message[0] === 0xfd) {
+        udp.send(Buffer.from([0x00]), remote.port, remote.address);
+      }
+    });
+    udp.on('error', () => undefined);
+    await new Promise<void>((resolve, reject) => {
+      const fail = (error: Error) => reject(error);
+      udp.once('error', fail);
+      udp.bind(this.port, '127.0.0.1', () => {
+        udp.removeListener('error', fail);
+        resolve();
+      });
+    });
+    return this.port;
   }
 
   sendAudioFrames(count: number, size = 188): void {
@@ -128,6 +158,16 @@ class FakeV7Server {
     this.sockets.clear();
     for (const socket of this.audioSockets) socket.destroy();
     this.audioSockets.clear();
+    const udp = this.udpV10;
+    this.udpV10 = null;
+    if (udp) {
+      udp.removeAllListeners();
+      try {
+        udp.close();
+      } catch {
+        // Never bound; nothing to close.
+      }
+    }
     await new Promise<void>((resolve) => {
       if (!this.server) return resolve();
       this.server.close(() => resolve());
@@ -223,24 +263,26 @@ async function connect(options: {
   password?: string;
   authMode?: 'ok' | 'reject';
   withAudio?: boolean;
+  protocol?: 'auto' | 'v7' | 'v10';
 } = {}) {
   server = new FakeV7Server();
   server.authMode = options.authMode ?? 'ok';
   const port = await server.start();
   const audioPort = options.withAudio === false ? await unusedPort() : server.audioPort;
   connection = new RcForbConnection();
+  const startedAt = Date.now();
   await connection.connect({
     type: 'rcforb',
     rcforb: {
       host: '127.0.0.1',
       port,
       audioPort,
-      protocol: 'v7',
+      protocol: options.protocol ?? 'v7',
       user: options.user,
       password: options.password,
     },
   });
-  return { connection, server };
+  return { connection, server, connectMs: Date.now() - startedAt };
 }
 
 describe('RcForbConnection', () => {
@@ -260,6 +302,74 @@ describe('RcForbConnection', () => {
     const info = connection.getConnectionInfo();
     expect(info.type).toBe(RadioConnectionType.RCFORB);
     expect(info.diagnostics).toMatchObject({ protocol: 'v7', serverId: 'RCForb', radioName: 'Dummy', modesDiscovered: true });
+  });
+
+  it('probes V10 in auto mode and falls back to V7 when UDP is silent', async () => {
+    const { connection } = await connect({ protocol: 'auto' });
+    expect(connection.getState()).toBe(RadioConnectionState.CONNECTED);
+    expect(connection.getConnectionInfo().diagnostics).toMatchObject({
+      protocol: 'v7',
+      v10Probe: { attempted: true, responded: false, elapsedMs: expect.any(Number) },
+    });
+  });
+
+  it('refuses to connect when auto probing finds a V10 endpoint', async () => {
+    server = new FakeV7Server();
+    const port = await server.start();
+    await server.startV10();
+    connection = new RcForbConnection();
+    const startedAt = Date.now();
+    let caught: RadioError | undefined;
+    try {
+      await connection.connect({
+        type: 'rcforb',
+        rcforb: { host: '127.0.0.1', port, audioPort: server.audioPort, protocol: 'auto' },
+      });
+    } catch (error) {
+      caught = error as RadioError;
+    }
+
+    expect(caught).toBeInstanceOf(RadioError);
+    expect(caught?.code).toBe(RadioErrorCode.INVALID_CONFIG);
+    expect(caught?.userMessageKey).toBe('radio:error.rcforbProtocolUnknown');
+    expect(caught?.context).toMatchObject({ protocol: 'v10', probeMs: expect.any(Number) });
+    // The response arrives well inside the probe window.
+    expect(Date.now() - startedAt).toBeLessThan(V10_PROBE_TIMEOUT_MS);
+    expect(connection.getState()).toBe(RadioConnectionState.ERROR);
+    // V7 was never opened: no control line reached the TCP fixture.
+    expect(server.received).toHaveLength(0);
+    expect(server.v10Received.some((datagram) => datagram[0] === 0xfd)).toBe(true);
+    expect(connection.getConnectionInfo().diagnostics).toMatchObject({
+      protocol: 'v7',
+      v10Probe: { attempted: true, responded: true, elapsedMs: expect.any(Number) },
+    });
+  });
+
+  it('never probes V10 when protocol is v7 and does not pay the probe delay', async () => {
+    const { connection, connectMs } = await connect({ protocol: 'v7' });
+    expect(connection.getConnectionInfo().diagnostics).toMatchObject({
+      protocol: 'v7',
+      v10Probe: { attempted: false, responded: false, elapsedMs: null },
+    });
+    expect(connectMs).toBeLessThan(V10_PROBE_TIMEOUT_MS);
+  });
+
+  it('rejects an explicit v10 configuration without probing', async () => {
+    server = new FakeV7Server();
+    const port = await server.start();
+    connection = new RcForbConnection();
+    await expect(connection.connect({
+      type: 'rcforb',
+      rcforb: { host: '127.0.0.1', port, audioPort: server.audioPort, protocol: 'v10' },
+    })).rejects.toMatchObject({
+      code: RadioErrorCode.INVALID_CONFIG,
+      userMessageKey: 'radio:error.rcforbProtocolUnknown',
+      context: { protocol: 'v10' },
+    });
+    expect(connection.getConnectionInfo().diagnostics).toMatchObject({
+      v10Probe: { attempted: false, responded: false, elapsedMs: null },
+    });
+    expect(server.received).toHaveLength(0);
   });
 
   it('emits a normalized S-meter reading', async () => {

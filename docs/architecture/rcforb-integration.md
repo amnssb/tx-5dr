@@ -16,7 +16,12 @@ it does for any other backend.
 P0 implements the V7 control channel. P1 adds the V7 audio channel (session id,
 control frames, frame statistics) and the transmit lease. V10 and V7 transmit
 audio remain follow-up phases. The `protocol` config field accepts `auto` / `v7`
-/ `v10`; `auto` reserves the probe-and-fallback shape but currently connects V7.
+/ `v10`. P3 adds the probe-and-fallback skeleton: `auto` probes UDP on
+`host:port` for up to 750 ms (three `0xFD` USERIN datagrams, any reply counts),
+then falls back to V7 when the port stays silent; a detected V10 endpoint is
+reported as `radio:error.rcforbProtocolUnknown` because the V10 transport is not
+implemented yet, and an explicit `v10` is rejected without probing. `v7` never
+probes and pays no added latency.
 
 ## Connection and state ownership
 
@@ -146,6 +151,8 @@ entries are display-only for the mode.
 
 Unit tests drive the real `RcForbConnection` against an in-process TCP fixture
 server (`FakeV7Server` in `__tests__/RcForbConnection.test.ts`) that replays the
-observed V7 state, login, echo and S-meter lines. Wire-format changes must keep
+observed V7 state, login, echo and S-meter lines. The same fixture can bind a
+fake UDP V10 endpoint on the same port (`startV10()`) that answers `0xFD` with
+`0x00`, which covers the probe-detects-V10 path. Wire-format changes must keep
 that fixture and the protocol notes in the reverse-engineering workspace in
 sync.
