@@ -5,8 +5,6 @@ import { RcForbConnection } from '../connections/RcForbConnection.js';
 import { RadioConnectionState } from '../connections/IRadioConnection.js';
 import { RadioErrorCode } from '../../utils/errors/RadioError.js';
 
-const CABLE_FRAMES_BIN = 'D:/amnssb/Documents/RCForb逆/analysis/real_v7_cable_speech/frames.bin';
-
 class FakeV7Server {
   private server: import('node:net').Server | null = null;
   private audioServer: import('node:net').Server | null = null;
