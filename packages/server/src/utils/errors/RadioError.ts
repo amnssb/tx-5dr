@@ -33,6 +33,10 @@ export enum RadioErrorCode {
   OPERATION_TIMEOUT = 'OPERATION_TIMEOUT',
   OPERATION_CANCELLED = 'OPERATION_CANCELLED',
   PTT_ACTIVATION_FAILED = 'PTT_ACTIVATION_FAILED',
+  /** Login succeeded, but the remote station does not grant transmit rights. */
+  TX_NOT_PERMITTED = 'TX_NOT_PERMITTED',
+  /** Transmit was interrupted by the remote station (TOT, protection, operator). */
+  TX_INTERRUPTED = 'TX_INTERRUPTED',
 
   // 状态错误 (5xxx)
   INVALID_STATE = 'INVALID_STATE',
