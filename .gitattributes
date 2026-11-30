@@ -1,0 +1,4 @@
+# Vendored build artifacts must be byte-identical on every platform: the build
+# verifies their sha256 against BUILD_INFO.json, and CRLF conversion would break
+# the check on Linux checkouts.
+packages/server/src/radio/connections/rcforb-speex-wasm/* -text
