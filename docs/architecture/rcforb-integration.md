@@ -100,6 +100,24 @@ libspeex vs NSpeex implementation difference, not an encoding difference);
 synced packets correlate 0.93-0.97. The earlier `decoded_nspeex.raw` reference
 is obsolete.
 
+## Transmit audio (experimental)
+
+Transmit reuses the same wasm: `createSpeexTxEncoder()` builds a per-channel
+encoder matching RCForb's own configuration (NB 8 kHz, quality 8, complexity
+3, no VBR — `SpeexCodec.cs:48`). `sendTxAudio(samples)` encodes contiguous
+160-sample frames and flushes them as one type=2 audio packet
+(`TcpClientV7.SendAudioPacket` framing), in 40 ms (2-frame) or 100 ms
+(5-frame) host-driven cadence.
+
+Preconditions are enforced by the existing gates: a granted transmit lease
+(P1) and a ready TX audio adapter registered by the Host (P1.7). `sendTxAudio`
+without both returns 0; `txPacketsSent` in diagnostics counts sent packets.
+
+The encoder round trip (vendored encode → vendored decode) is covered by
+tests. Real-radio loopback (remote decode → RF → our RX) has not been
+performed yet: transmit stays experimental until a live test confirms the
+remote station decodes our audio.
+
 ## Permissions
 
 Remote roles (`(A)`, `(X)`, `(C)`) are session diagnostics, not capabilities.

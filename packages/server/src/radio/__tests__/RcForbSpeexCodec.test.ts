@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { createSpeexPacketDecoder } from '../connections/RcForbSpeexCodec.js';
 
@@ -9,12 +10,15 @@ import { createSpeexPacketDecoder } from '../connections/RcForbSpeexCodec.js';
  * 19-32 diverge (known NSpeex vs libspeex implementation difference). The
  * assertions below pin packet-level behavior without needing the reference:
  * 48000 samples, zero truncation, non-silent output.
+ *
+ * The capture lives outside the repo, so the path comes from the
+ * `RCFORB_ACCEPTANCE_FRAMES_BIN` environment variable; tests skip when it is
+ * unset or the file is missing (CI always skips).
  */
 
-const CABLE_FRAMES_BIN = 'D:/amnssb/Documents/RCForb逆/analysis/real_v7_cable_speech/frames.bin';
+const CABLE_FRAMES_BIN = process.env.RCFORB_ACCEPTANCE_FRAMES_BIN ?? '';
 
 function readFrames(file: string): Buffer[] {
-  const { readFileSync } = require('node:fs') as typeof import('node:fs');
   const buf = readFileSync(file);
   const out: Buffer[] = [];
   let pos = 0;
@@ -25,6 +29,16 @@ function readFrames(file: string): Buffer[] {
     pos += len;
   }
   return out;
+}
+
+function captureAvailable(): boolean {
+  if (!CABLE_FRAMES_BIN) return false;
+  try {
+    readFileSync(CABLE_FRAMES_BIN);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 describe('RcForbSpeexCodec (vendored wasm)', () => {
@@ -38,17 +52,7 @@ describe('RcForbSpeexCodec (vendored wasm)', () => {
   });
 
   it('decodes the 60-packet real capture to 48000 samples without truncation', async () => {
-    let exists = false;
-    try {
-      (require('node:fs') as typeof import('node:fs')).accessSync(CABLE_FRAMES_BIN);
-      exists = true;
-    } catch {
-      exists = false;
-    }
-    if (!exists) {
-      console.warn('acceptance capture not present on this machine; skipping');
-      return;
-    }
+    if (!captureAvailable()) return;
     const session = await createSpeexPacketDecoder();
     try {
       const frames = readFrames(CABLE_FRAMES_BIN);
