@@ -102,6 +102,26 @@ export class RcForbAudioChannel extends EventEmitter<RcForbAudioChannelEvents> {
     this.socket.write(frame);
   }
 
+  /**
+   * Send one transmit audio packet: a 10-byte header (type=2) plus the
+   * contiguous Speex frame payload, mirroring TcpClientV7.SendAudioPacket.
+   * The payload must be >= 20 bytes (20..2047) to be classified as audio.
+   */
+  sendAudioPacket(payload: Buffer): boolean {
+    if (!this.socket || this.socket.destroyed || !this.socket.writable) return false;
+    if (payload.length < 20 || payload.length > 2047) return false;
+    const frame = Buffer.alloc(10 + payload.length);
+    frame.writeInt32LE(payload.length, 0);
+    frame[4] = 2;
+    payload.copy(frame, 10);
+    try {
+      this.socket.write(frame);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     const socket = this.socket;
     this.connected = false;

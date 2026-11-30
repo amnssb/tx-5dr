@@ -39,6 +39,10 @@ that generation remain in use. V10 has been validated against a mock so far.
   capture decodes to 48000 samples with zero truncation; correlation against
   the server's own NSpeex decoder is 0.9239 (packets 19-32 diverge — a known
   NSpeex vs libspeex implementation difference).
+- V7 transmit audio (P2) encodes with the same wasm in RCForb's own encoder
+  configuration (quality 8, no VBR) and ships as type=2 audio packets under
+  the granted lease. It stays experimental until a real-radio loopback
+  confirms the remote station decodes our audio.
 
 ## Scope of the first phase (P0)
 

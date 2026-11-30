@@ -246,7 +246,7 @@ export async function createSpeexPacketDecoder(): Promise<SpeexPacketDecoderSess
   };
 }
 
-/** Encode one 8 kHz Float32 frame (P2 transmit audio; also used by tests). */
+/** Encode one 8 kHz Float32 frame (test round trip). */
 export async function encodeSpeexFrame(samples: Float32Array): Promise<Uint8Array | null> {
   try {
     const factory = await getFactory();
@@ -258,6 +258,70 @@ export async function encodeSpeexFrame(samples: Float32Array): Promise<Uint8Arra
     logger.debug('Speex encode failed', error);
     return null;
   }
+}
+
+/**
+ * A TX encoder session matching RCForb's own encoder configuration
+ * (NB 8 kHz, quality 8, complexity 3, no VBR — SpeexCodec.cs:48). Each
+ * transmit channel owns one session; `encode` takes exactly one frame of
+ * samples (160 at 8 kHz) and returns the encoded bytes.
+ */
+export interface SpeexTxEncoderSession {
+  /** Samples per encode call (160 at 8 kHz narrowband). */
+  readonly frameSize: number;
+  encode(samples: Float32Array): Uint8Array | null;
+  destroy(): void;
+}
+
+interface PacketModuleWithEncoder extends PacketModule {
+  _speex_js_encoder_create(sampleRate: number, quality: number, complexity: number, vbr: number): number;
+  _speex_js_encoder_frame_size(handle: number): number;
+  _speex_js_encoder_destroy(handle: number): void;
+  _speex_js_encode(handle: number, inPtr: number, samples: number, outPtr: number, outLen: number): number;
+}
+
+const TX_ENCODER_QUALITY = 8;
+const TX_ENCODER_COMPLEXITY = 3;
+const TX_ENCODER_MAX_FRAME_BYTES = 512;
+
+/**
+ * Create a per-channel TX encoder session on the vendored wasm, configured
+ * exactly like RCForb's own encoder. Returns null when the vendored wasm is
+ * unavailable (the P2 transmit path requires it).
+ */
+export async function createSpeexTxEncoder(): Promise<SpeexTxEncoderSession | null> {
+  const mod = (await getPacketModule()) as PacketModuleWithEncoder | null;
+  if (!mod || typeof mod._speex_js_encoder_create !== 'function') return null;
+  const handle = mod._speex_js_encoder_create(RC_FORB_SAMPLE_RATE, TX_ENCODER_QUALITY, TX_ENCODER_COMPLEXITY, 0);
+  if (!handle) throw new Error('vendored Speex encoder init failed');
+  const frameSize = mod._speex_js_encoder_frame_size(handle);
+  if (frameSize <= 0) {
+    mod._speex_js_encoder_destroy(handle);
+    throw new Error('vendored Speex encoder frame size invalid');
+  }
+  const inPtr = mod._malloc(frameSize * 2);
+  const outPtr = mod._malloc(TX_ENCODER_MAX_FRAME_BYTES);
+  logger.info(`Vendored Speex TX encoder ready (${RC_FORB_SAMPLE_RATE} Hz, frameSize=${frameSize}, quality=${TX_ENCODER_QUALITY})`);
+  return {
+    frameSize,
+    encode(samples: Float32Array): Uint8Array | null {
+      if (samples.length !== frameSize) return null;
+      const pcm = new Int16Array(frameSize);
+      for (let i = 0; i < frameSize; i++) {
+        const clamped = Math.max(-1, Math.min(1, samples[i]));
+        pcm[i] = Math.round(clamped * 32767);
+      }
+      mod.HEAP16.set(pcm, inPtr >> 1);
+      const length = mod._speex_js_encode(handle, inPtr, frameSize, outPtr, TX_ENCODER_MAX_FRAME_BYTES);
+      if (length <= 0) return null;
+      return new Uint8Array(mod.HEAP16.buffer, outPtr, length).slice();
+    },
+    destroy(): void {
+      mod._speex_js_encoder_destroy(handle);
+      mod._free(inPtr);
+      mod._free(outPtr);
+    },
+  };
 }
 
 /** Test-only reset. */

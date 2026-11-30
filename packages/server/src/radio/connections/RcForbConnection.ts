@@ -38,7 +38,7 @@ import { buildLevelMeterReading } from './meterUtils.js';
 import { createRcForbCapabilityBindings } from '../capabilities/rcforb-bindings.js';
 import type { RadioCapabilityBindings } from '../capabilities/types.js';
 import { RcForbAudioChannel } from './RcForbAudioChannel.js';
-import { createSpeexPacketDecoder, RC_FORB_AUDIO_SAMPLE_RATE, type SpeexPacketDecoderSession } from './RcForbSpeexCodec.js';
+import { createSpeexPacketDecoder, createSpeexTxEncoder, RC_FORB_AUDIO_SAMPLE_RATE, type SpeexPacketDecoderSession, type SpeexTxEncoderSession } from './RcForbSpeexCodec.js';
 
 const logger = createLogger('RcForbConnection');
 
@@ -111,9 +111,11 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
 
   private audio: RcForbAudioChannel | null = null;
   private speexSession: SpeexPacketDecoderSession | null = null;
+  private txEncoder: SpeexTxEncoderSession | null = null;
   private audioSessionMatched = false;
   private audioFrames = 0;
   private truncatedPackets = 0;
+  private txPacketsSent = 0;
   private audioBytes = 0;
   private controlOn = 0;
   private controlOff = 0;
@@ -360,6 +362,7 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
           lease: this.lease,
           txAudioReady: this.isTxAudioReady(),
           truncatedPackets: this.truncatedPackets,
+          txPacketsSent: this.txPacketsSent,
           decodeMode: this.speexSession?.mode ?? 'unavailable',
         },
       },
@@ -380,7 +383,29 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   }
 
   isTxAudioReady(): boolean {
-    return this.txAudioAdapter?.isReady() === true;
+    return this.txAudioAdapter?.isReady() === true && this.txEncoder !== null;
+  }
+
+  /**
+   * Send one block of 8 kHz mono Float32 transmit audio: encodes contiguous
+   * 160-sample frames on the vendored wasm and flushes them as a single
+   * type=2 audio packet (mirroring TcpClientV7.SendAudioPacket). Call only
+   * while the transmit lease is granted.
+   */
+  sendTxAudio(samples: Float32Array): number {
+    if (!this.txEncoder || !this.audio?.isConnected() || this.lease !== 'granted') return 0;
+    const frames = Math.floor(samples.length / this.txEncoder.frameSize);
+    if (frames === 0) return 0;
+    const payload: number[] = [];
+    for (let f = 0; f < frames; f++) {
+      const encoded = this.txEncoder.encode(samples.subarray(f * this.txEncoder.frameSize, (f + 1) * this.txEncoder.frameSize));
+      if (!encoded) continue;
+      for (const byte of encoded) payload.push(byte);
+    }
+    if (payload.length < 20) return 0;
+    const sent = this.audio.sendAudioPacket(Buffer.from(payload)) ? frames * this.txEncoder.frameSize : 0;
+    if (sent > 0) this.txPacketsSent += 1;
+    return sent;
   }
 
   // ---------------------------------------------------------------------
@@ -447,6 +472,13 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
       this.speexSession = null;
       logger.warn('RCForb Speex decoder session failed to start', error);
     }
+    // TX encoder session, configured like RCForb's own encoder (quality 8).
+    try {
+      this.txEncoder = await createSpeexTxEncoder();
+    } catch (error) {
+      this.txEncoder = null;
+      logger.warn('RCForb Speex TX encoder failed to start', error);
+    }
     const channel = new RcForbAudioChannel();
     channel.on('control', (type) => this.handleControlFrame(type));
     channel.on('audio', (payload) => this.handleAudioFrame(payload));
@@ -478,6 +510,8 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
     audio?.close();
     this.speexSession?.destroy();
     this.speexSession = null;
+    this.txEncoder?.destroy();
+    this.txEncoder = null;
     this.abortLease();
   }
 
