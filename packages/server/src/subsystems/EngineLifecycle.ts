@@ -11,6 +11,7 @@ import { ConfigManager } from '../config/config-manager.js';
 import { ResourceManager, type SimplifiedResourceConfig } from '../utils/ResourceManager.js';
 import { IcomWlanAudioAdapter } from '../audio/IcomWlanAudioAdapter.js';
 import { TciAudioAdapter } from '../audio/TciAudioAdapter.js';
+import { RcForbAudioAdapter } from '../audio/RcForbAudioAdapter.js';
 import { OpenWebRXAudioAdapter } from '../openwebrx/OpenWebRXAudioAdapter.js';
 import { AudioDeviceManager } from '../audio/audio-device-manager.js';
 import type { AudioSidecarController } from './AudioSidecarController.js';
@@ -87,6 +88,9 @@ export class EngineLifecycle {
 
   // TCI / SunSDR 音频适配器
   private tciAudioAdapter: TciAudioAdapter | null = null;
+
+  // RCForb / RemoteHams 音频适配器
+  private rcforbAudioAdapter: RcForbAudioAdapter | null = null;
 
   // OpenWebRX 音频适配器
   private openwebrxAudioAdapter: OpenWebRXAudioAdapter | null = null;
@@ -241,6 +245,41 @@ export class EngineLifecycle {
             audioStreamManager.setTciAudioAdapter(null);
             this.tciAudioAdapter = null;
             logger.debug('TCI audio adapter cleaned up');
+          }
+        },
+        priority: 2,
+        dependencies: [],
+        optional: true,
+      },
+      {
+        name: 'rcforbAudioAdapter',
+        start: async () => {
+          const radioConfig = configManager.getRadioConfig();
+          if (radioConfig.type !== 'rcforb') {
+            logger.debug('Not RCForb mode, skipping adapter init');
+            return;
+          }
+          logger.debug('Initializing RCForb audio adapter');
+          const rcforbConnection = radioManager.getRcForbConnection();
+          if (!rcforbConnection || !rcforbConnection.isHealthy()) {
+            logger.warn('RCForb radio not connected, falling back to normal audio input');
+            return;
+          }
+          this.rcforbAudioAdapter = new RcForbAudioAdapter(rcforbConnection);
+          audioStreamManager.setRcForbAudioAdapter(this.rcforbAudioAdapter);
+          // Transmit is gated on this adapter: without it setPTT fails closed.
+          rcforbConnection.setTxAudioAdapter(this.rcforbAudioAdapter);
+          const audioDeviceManager = AudioDeviceManager.getInstance();
+          audioDeviceManager.setRcForbConnectedCallback(() => rcforbConnection.isHealthy());
+          logger.debug('RCForb audio adapter initialized');
+        },
+        stop: async () => {
+          if (this.rcforbAudioAdapter) {
+            this.rcforbAudioAdapter.stopReceiving();
+            audioStreamManager.setRcForbAudioAdapter(null);
+            radioManager.getRcForbConnection()?.setTxAudioAdapter(null);
+            this.rcforbAudioAdapter = null;
+            logger.debug('RCForb audio adapter cleaned up');
           }
         },
         priority: 2,

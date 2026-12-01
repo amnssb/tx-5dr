@@ -10,6 +10,7 @@ import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
 import type { IcomWlanAudioAdapter } from './IcomWlanAudioAdapter.js';
 import type { TciAudioAdapter } from './TciAudioAdapter.js';
+import type { RcForbAudioAdapter } from './RcForbAudioAdapter.js';
 import type { PreparedTciAudioTransmission } from '../radio/connections/TciConnection.js';
 import type { AudioFrameMeta } from '../radio/connections/IRadioConnection.js';
 import type { OpenWebRXAudioAdapter } from '../openwebrx/OpenWebRXAudioAdapter.js';
@@ -44,6 +45,9 @@ const DETERMINISTIC_TX_SUBMISSION_LEAD_MS = 100;
 const ICOM_WLAN_TX_TARGET_BUFFER_LEAD_MS = 150;
 const ICOM_WLAN_TX_MAX_WAIT_SLICE_MS = 20;
 const TCI_AUDIO_DEVICE_NAME = 'TCI Audio';
+const RCFORB_AUDIO_DEVICE_NAME = 'RCForb';
+/** One type=2 packet per 5 Speex frames (~100 ms at 8 kHz), matching real captures. */
+const RC_FORB_TX_CHUNK_SIZE = 800;
 const RTAUDIO_TX_CONSUME_WATCHDOG_MS = 750;
 const RTAUDIO_TX_DRAIN_TIMEOUT_FLOOR_MS = 1000;
 const RTAUDIO_TX_START_ACK_TIMEOUT_MS = 2000;
@@ -54,7 +58,7 @@ const RTAUDIO_TX_MAX_CONSECUTIVE_WRITE_FAILURES = 20;
 const RTAUDIO_OUTPUT_WARNING_LOG_WINDOW_MS = 5000;
 const MAX_SERIALIZED_INPUT_INGEST_DEPTH = 3;
 
-export type NativeAudioInputSourceKind = 'audio-device' | 'icom-wlan' | 'tci' | 'openwebrx';
+export type NativeAudioInputSourceKind = 'audio-device' | 'icom-wlan' | 'tci' | 'rcforb' | 'openwebrx';
 
 interface SerializedInputIngestQueue {
   generation: number;
@@ -362,6 +366,11 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
   private usingTciInput = false;
   private usingTciOutput = false;
 
+  // RCForb / RemoteHams 音频适配器（外部注入）
+  private rcforbAudioAdapter: RcForbAudioAdapter | null = null;
+  private usingRcForbInput = false;
+  private usingRcForbOutput = false;
+
   // OpenWebRX 音频适配器（外部注入）
   private openwebrxAudioAdapter: OpenWebRXAudioAdapter | null = null;
   private usingOpenWebRXInput = false;
@@ -475,6 +484,14 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
   setTciAudioAdapter(adapter: TciAudioAdapter | null): void {
     this.tciAudioAdapter = adapter;
     logger.info(`TCI audio adapter ${adapter ? 'set' : 'cleared'}`);
+  }
+
+  /**
+   * 设置 RCForb 音频适配器（由 EngineLifecycle 注入）
+   */
+  setRcForbAudioAdapter(adapter: RcForbAudioAdapter | null): void {
+    this.rcforbAudioAdapter = adapter;
+    logger.info(`RCForb audio adapter ${adapter ? 'set' : 'cleared'}`);
   }
 
   /**
@@ -628,6 +645,46 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
         this.isStreaming = true;
         logger.info('TCI audio input started', {
           sourceSampleRate: this.tciAudioAdapter.getSampleRate(),
+          processingSampleRate: this.inputProcessingSampleRate,
+        });
+        this.emit('started');
+        return;
+      }
+
+      // 检测是否为 RCForb 虚拟设备
+      if (configuredInputDeviceId === 'rcforb-input' || audioConfig.inputDeviceName === RCFORB_AUDIO_DEVICE_NAME) {
+        logger.info('RCForb virtual input device detected');
+
+        if (!this.rcforbAudioAdapter) {
+          logger.warn('RCForb audio adapter not set, skipping audio stream start');
+          this.deviceId = 'rcforb-input';
+          this.activeInputDeviceName = RCFORB_AUDIO_DEVICE_NAME;
+          this.usingRcForbInput = false;
+          this.isStreaming = true;
+          this.emit('started');
+          return;
+        }
+
+        this.usingRcForbInput = true;
+        this.rcforbAudioAdapter.startReceiving();
+        this.rcforbAudioAdapter.on('audioData', (samples: Float32Array, frameMeta?: AudioFrameMeta) => {
+          void this.ingestInputSamples(
+            samples,
+            frameMeta?.sampleRate ?? this.rcforbAudioAdapter?.getSampleRate() ?? DEFAULT_INPUT_PROCESSING_SAMPLE_RATE,
+            'rcforb',
+            frameMeta,
+          );
+        });
+        this.rcforbAudioAdapter.on('error', (error: Error) => {
+          logger.error('RCForb audio error', error);
+          this.emit('error', error);
+        });
+
+        this.deviceId = 'rcforb-input';
+        this.activeInputDeviceName = RCFORB_AUDIO_DEVICE_NAME;
+        this.isStreaming = true;
+        logger.info('RCForb audio input started', {
+          sourceSampleRate: this.rcforbAudioAdapter.getSampleRate(),
           processingSampleRate: this.inputProcessingSampleRate,
         });
         this.emit('started');
@@ -802,6 +859,15 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
         this.tciAudioAdapter.removeAllListeners('error');
         this.usingTciInput = false;
         logger.info('TCI audio input stopped');
+      }
+
+      // 停止 RCForb 音频输入
+      if (this.usingRcForbInput && this.rcforbAudioAdapter) {
+        this.rcforbAudioAdapter.stopReceiving();
+        this.rcforbAudioAdapter.removeAllListeners('audioData');
+        this.rcforbAudioAdapter.removeAllListeners('error');
+        this.usingRcForbInput = false;
+        logger.info('RCForb audio input stopped');
       }
 
       // 停止 OpenWebRX 音频输入
@@ -1096,6 +1162,26 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
         }
       }
 
+      // 检测是否为 RCForb 虚拟设备
+      if (resolvedOutputDeviceId === 'rcforb-output' || audioConfig.outputDeviceName === RCFORB_AUDIO_DEVICE_NAME) {
+        logger.info('RCForb virtual output device detected');
+
+        if (!this.rcforbAudioAdapter) {
+          logger.warn('RCForb audio adapter not set, falling back to default audio device');
+          resolvedOutputDeviceId = undefined;
+          resolvedOutputHardwareId = undefined;
+        } else {
+          this.usingRcForbOutput = true;
+          this.outputStreamGeneration++;
+          this.outputRuntimeIssueError = null;
+          this.outputDeviceId = 'rcforb-output';
+          this.activeOutputDeviceName = RCFORB_AUDIO_DEVICE_NAME;
+          this.isOutputting = true;
+          logger.info('RCForb audio output started (8kHz Speex, 100ms packets)');
+          return;
+        }
+      }
+
       if (audioConfig.outputRouteKey || isAndroidAudioDeviceId(resolvedOutputDeviceId) || configuredOutputDeviceName?.startsWith('[Android]') || (isAndroidBridgeRuntime() && (!configuredOutputDeviceName || isLegacyAndroidAudioDeviceName('output', configuredOutputDeviceName)))) {
         const audioDeviceManager = AudioDeviceManager.getInstance();
         const androidDevice = audioDeviceManager.resolveAndroidDeviceForStream(
@@ -1333,7 +1419,7 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
    */
   async stopOutput(): Promise<void> {
     this.deterministicMonitorTap?.abort();
-    if (!this.isOutputting && !this.rtAudioOutput && !this.usingIcomWlanOutput && !this.usingTciOutput && !this.usingAndroidOutput) {
+    if (!this.isOutputting && !this.rtAudioOutput && !this.usingIcomWlanOutput && !this.usingTciOutput && !this.usingRcForbOutput && !this.usingAndroidOutput) {
       logger.warn('audio output is not running');
       return;
     }
@@ -1354,6 +1440,12 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
         await this.tciAudioAdapter?.stopOutput().catch((error) => logger.debug('Failed to stop TCI audio output', error));
         this.usingTciOutput = false;
         logger.info('TCI audio output stopped');
+      }
+
+      // RCForb 音频通道由连接持有，这里只清除路由标志
+      if (this.usingRcForbOutput) {
+        this.usingRcForbOutput = false;
+        logger.info('RCForb audio output stopped');
       }
 
       if (this.usingAndroidOutput) {
@@ -2462,7 +2554,7 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
   private createDeterministicMonitorTap(
     playbackId: number,
     sampleRate: number,
-    backend: 'rtaudio' | 'tci' | 'icom-wlan' | 'android',
+    backend: 'rtaudio' | 'tci' | 'icom-wlan' | 'rcforb' | 'android',
     enabled: boolean,
     reservedLeadMs = 0,
   ): DeterministicTxMonitorTap | null {
@@ -2878,20 +2970,28 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
       ? { kind: 'icom' as const, adapter: this.icomWlanAudioAdapter }
       : this.usingTciOutput && this.tciAudioAdapter
         ? { kind: 'tci' as const, adapter: this.tciAudioAdapter }
-        : null;
+        : this.usingRcForbOutput && this.rcforbAudioAdapter
+          ? { kind: 'rcforb' as const, adapter: this.rcforbAudioAdapter }
+          : null;
     if (!radioAdapter && !this.usingAndroidOutput && (!this.isOutputting || !this.rtAudioOutput)) {
       throw new Error('audio output stream not started');
     }
     if (!radioAdapter && !this.usingAndroidOutput) return this.openRtAudioDeterministicPlayback(options);
     if (radioAdapter?.kind === 'tci') return this.openPreparedTciPlayback(radioAdapter.adapter, options);
 
-    const sampleRate = radioAdapter ? this.getInternalSampleRate() : this.outputSampleRate;
-    const frameSamples = radioAdapter ? ICOM_WLAN_TX_CHUNK_SIZE : Math.max(64, this.outputBufferSize || 1024);
+    // RCForb speaks 8 kHz Speex, so producers generate directly at the adapter
+    // rate (same idea as ICOM's native 12 kHz zero-resample path).
+    const sampleRate = radioAdapter
+      ? (radioAdapter.kind === 'rcforb' ? radioAdapter.adapter.getSampleRate() : this.getInternalSampleRate())
+      : this.outputSampleRate;
+    const frameSamples = radioAdapter
+      ? (radioAdapter.kind === 'rcforb' ? RC_FORB_TX_CHUNK_SIZE : ICOM_WLAN_TX_CHUNK_SIZE)
+      : Math.max(64, this.outputBufferSize || 1024);
     const highWaterSamples = sampleRate;
     const lowWaterSamples = Math.round(sampleRate * 0.3);
     const playbackId = ++this.playbackSequence;
     const monitorTap = this.createDeterministicMonitorTap(
-      playbackId, sampleRate, radioAdapter ? 'icom-wlan' : 'android',
+      playbackId, sampleRate, radioAdapter ? (radioAdapter.kind === 'rcforb' ? 'rcforb' : 'icom-wlan') : 'android',
       Boolean(options.injectIntoMonitor), DETERMINISTIC_TX_SUBMISSION_LEAD_MS,
     );
     const queue: Float32Array[] = [];
@@ -3105,7 +3205,19 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
       ? { label: 'ICOM WLAN', kind: 'icom-wlan' as const, adapter: this.icomWlanAudioAdapter }
       : this.usingTciOutput && this.tciAudioAdapter
         ? { label: 'TCI', kind: 'tci' as const, adapter: this.tciAudioAdapter }
-        : null;
+        : this.usingRcForbOutput && this.rcforbAudioAdapter
+          ? { label: 'RCForb', kind: 'rcforb' as const, adapter: this.rcforbAudioAdapter }
+          : null;
+
+    // RCForb carries 8 kHz Speex: resample once here so the chunking loop, the
+    // pacing clock and the release tail all work in the adapter's own rate.
+    if (radioAudioOutput?.kind === 'rcforb') {
+      const adapterRate = radioAudioOutput.adapter.getSampleRate();
+      if (targetSampleRate !== adapterRate) {
+        audioData = await resampleAudioProfessional(audioData, targetSampleRate, adapterRate, 1);
+        targetSampleRate = adapterRate;
+      }
+    }
 
     if (radioAudioOutput) {
       const radioAudioAdapter = radioAudioOutput.adapter;
@@ -3125,7 +3237,7 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
         const hrStart = performance.now();
         let samplesWritten = 0;
         let tciTransmissionStarted = false;
-        let chunkSize = ICOM_WLAN_TX_CHUNK_SIZE;
+        let chunkSize = radioAudioOutput.kind === 'rcforb' ? RC_FORB_TX_CHUNK_SIZE : ICOM_WLAN_TX_CHUNK_SIZE;
         let targetLeadMs = ICOM_WLAN_TX_TARGET_BUFFER_LEAD_MS;
         let waitSliceMs = ICOM_WLAN_TX_MAX_WAIT_SLICE_MS;
         let playbackStarted = false;
@@ -3941,6 +4053,16 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
       };
     }
 
+    if (this.usingRcForbOutput && this.rcforbAudioAdapter) {
+      const outputSampleRate = this.rcforbAudioAdapter.getSampleRate();
+      return {
+        available: this.isOutputting,
+        kind: 'rcforb',
+        outputSampleRate,
+        outputBufferSize: Math.max(80, Math.round(outputSampleRate * 0.01)),
+      };
+    }
+
     if (this.usingAndroidOutput && this.androidAudioOutput) {
       return {
         available: this.isOutputting,
@@ -3959,8 +4081,12 @@ export class AudioStreamManager extends EventEmitter<AudioStreamEvents> {
   }
 
   private async writeVoiceTxOutputChunk(samples: Float32Array, sink: VoiceTxOutputSinkState): Promise<boolean> {
-    if (sink.kind === 'icom-wlan' || sink.kind === 'tci') {
-      const adapter = sink.kind === 'tci' ? this.tciAudioAdapter : this.icomWlanAudioAdapter;
+    if (sink.kind === 'icom-wlan' || sink.kind === 'tci' || sink.kind === 'rcforb') {
+      const adapter = sink.kind === 'tci'
+        ? this.tciAudioAdapter
+        : sink.kind === 'rcforb'
+          ? this.rcforbAudioAdapter
+          : this.icomWlanAudioAdapter;
       if (!adapter) {
         return false;
       }

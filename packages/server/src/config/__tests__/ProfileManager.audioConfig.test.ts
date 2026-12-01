@@ -327,6 +327,35 @@ describe('ProfileManager audio runtime config application', () => {
     }));
   });
 
+  it('defaults RCForb Profiles to the RCForb virtual audio device', async () => {
+    const manager = ProfileManager.getInstance();
+
+    const profile = await manager.createProfile({
+      name: 'Remote station',
+      radio: {
+        type: 'rcforb',
+        rcforb: {
+          host: '127.0.0.1',
+          port: 4525,
+          audioPort: 4524,
+          protocol: 'v7',
+          user: 'test',
+          password: 'test',
+        },
+      } as RadioProfile['radio'],
+    });
+
+    expect(profile.audioLockedToRadio).toBe(true);
+    expect(profile.audio).toMatchObject({
+      inputDeviceName: 'RCForb',
+      outputDeviceName: 'RCForb',
+    });
+    expect(mockConfigManager.addProfile).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'Remote station',
+      audioLockedToRadio: true,
+    }));
+  });
+
   it('marks TCI Profile radio updates as locked to radio audio', async () => {
     state.profiles = [makeProfile({
       audio: {
@@ -367,6 +396,36 @@ describe('ProfileManager audio runtime config application', () => {
     expect(mockReloadAudioConfig).toHaveBeenCalledTimes(1);
     expect(mockEngine.start).toHaveBeenCalledTimes(1);
     expect(mockReloadAudioConfig.mock.invocationCallOrder[0]).toBeLessThan(mockEngine.start.mock.invocationCallOrder[0]);
+  });
+
+  it('defaults an RCForb Profile without device names to the virtual audio device on activation', async () => {
+    state.profiles = [makeProfile({
+      id: 'profile-rcforb',
+      name: 'Remote station',
+      radio: {
+        type: 'rcforb',
+        rcforb: { host: '127.0.0.1', port: 4525, audioPort: 4524, protocol: 'v7', user: 'test', password: 'test' },
+      } as RadioProfile['radio'],
+      audio: {
+        inputSampleRate: 48000,
+        outputSampleRate: 48000,
+        inputBufferSize: 1024,
+        outputBufferSize: 1024,
+        outputSampleFormat: 'float32',
+        outputChannelMode: 'mono',
+      },
+    })];
+    const manager = ProfileManager.getInstance();
+
+    await manager.activateProfile('profile-rcforb');
+
+    expect(mockConfigManager.updateProfile).toHaveBeenCalledWith('profile-rcforb', expect.objectContaining({
+      audioLockedToRadio: true,
+      audio: expect.objectContaining({
+        inputDeviceName: 'RCForb',
+        outputDeviceName: 'RCForb',
+      }),
+    }));
   });
 
   it('aligns the engine mode with the activated Profile before starting it', async () => {

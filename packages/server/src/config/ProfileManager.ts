@@ -33,8 +33,12 @@ export class ProfileManager {
     const now = Date.now();
 
     // Radio-audio modes default to their virtual audio device when the user has not specified one.
-    const audioLockedToRadio = data.radio.type === 'icom-wlan' || data.radio.type === 'tci';
-    const radioAudioDeviceName = data.radio.type === 'tci' ? 'TCI Audio' : 'ICOM WLAN';
+    const audioLockedToRadio = data.radio.type === 'icom-wlan' || data.radio.type === 'tci' || data.radio.type === 'rcforb';
+    const radioAudioDeviceName = data.radio.type === 'tci'
+      ? 'TCI Audio'
+      : data.radio.type === 'rcforb'
+        ? 'RCForb'
+        : 'ICOM WLAN';
     let audio: AudioDeviceSettings = normalizeAudioDeviceSettings(data.audio || { inputSampleRate: 48000, outputSampleRate: 48000, inputBufferSize: 1024, outputBufferSize: 1024 });
 
     if (audioLockedToRadio && !audio.inputDeviceName && !audio.outputDeviceName) {
@@ -73,9 +77,13 @@ export class ProfileManager {
     const existingProfile = configManager.getProfile(id);
 
     // 如果更新了电台类型为 radio-audio 模式，标记锁定但不强制覆盖用户的音频设备选择
-    if (updates.radio?.type === 'icom-wlan' || updates.radio?.type === 'tci') {
+    if (updates.radio?.type === 'icom-wlan' || updates.radio?.type === 'tci' || updates.radio?.type === 'rcforb') {
       updates.audioLockedToRadio = true;
-      const radioAudioDeviceName = updates.radio.type === 'tci' ? 'TCI Audio' : 'ICOM WLAN';
+      const radioAudioDeviceName = updates.radio.type === 'tci'
+        ? 'TCI Audio'
+        : updates.radio.type === 'rcforb'
+          ? 'RCForb'
+          : 'ICOM WLAN';
       // 仅在未提供音频配置时默认设置对应虚拟设备
       if (!updates.audio) {
         if (!existingProfile?.audio?.inputDeviceName && !existingProfile?.audio?.outputDeviceName) {
@@ -171,9 +179,24 @@ export class ProfileManager {
    */
   async activateProfile(id: string): Promise<{ success: boolean; profile: RadioProfile; wasRunning: boolean }> {
     const configManager = ConfigManager.getInstance();
-    const profile = configManager.getProfile(id);
+    let profile = configManager.getProfile(id);
     if (!profile) {
       throw new Error(`Profile ${id} does not exist`);
+    }
+
+    // Profiles created before RCForb audio wiring carry no virtual device
+    // names. Default them like createProfile() does, never overriding devices
+    // the user picked explicitly.
+    if (
+      profile.radio.type === 'rcforb'
+      && !profile.audio?.inputDeviceName
+      && !profile.audio?.outputDeviceName
+    ) {
+      profile = await configManager.updateProfile(id, {
+        audio: { ...profile.audio, inputDeviceName: 'RCForb', outputDeviceName: 'RCForb' },
+        audioLockedToRadio: true,
+      });
+      logger.info('RCForb profile defaulted to the virtual audio devices');
     }
 
     const engine = DigitalRadioEngine.getInstance();

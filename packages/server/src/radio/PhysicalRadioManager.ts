@@ -2340,6 +2340,20 @@ export class PhysicalRadioManager extends EventEmitter<PhysicalRadioManagerEvent
   }
 
   /**
+   * 获取 RCForb 连接（用于音频适配器）
+   */
+  getRcForbConnection(): any | null {
+    if (
+      !this.connection ||
+      this.connection.getType() !== RadioConnectionType.RCFORB
+    ) {
+      return null;
+    }
+
+    return this.connection;
+  }
+
+  /**
    * 获取当前活动连接
    */
   getActiveConnection(): IRadioConnection | null {
