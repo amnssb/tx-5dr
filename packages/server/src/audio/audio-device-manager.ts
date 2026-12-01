@@ -54,6 +54,7 @@ export class AudioDeviceManager {
   private static instance: AudioDeviceManager;
   private icomWlanConnectedCallback: (() => boolean) | null = null;
   private tciConnectedCallback: (() => boolean) | null = null;
+  private rcforbConnectedCallback: (() => boolean) | null = null;
   private readonly deviceRegistry: Record<AudioDirection, Map<string, RegisteredAudioDevice>> = {
     input: new Map(),
     output: new Map(),
@@ -86,6 +87,13 @@ export class AudioDeviceManager {
    */
   setTciConnectedCallback(callback: () => boolean): void {
     this.tciConnectedCallback = callback;
+  }
+
+  /**
+   * 设置 RCForb 连接状态检查回调
+   */
+  setRcForbConnectedCallback(callback: () => boolean): void {
+    this.rcforbConnectedCallback = callback;
   }
 
   async initializeDeviceRegistry(): Promise<void> {
@@ -207,6 +215,9 @@ export class AudioDeviceManager {
       if (this.shouldShowTciDevice()) {
         deduped.unshift(this.createTciDevice('input'));
       }
+      if (this.shouldShowRcForbDevice()) {
+        deduped.unshift(this.createRcForbDevice('input'));
+      }
 
       const openwebrxDevices = this.getOpenWebRXVirtualDevices();
       if (openwebrxDevices.length > 0) {
@@ -218,6 +229,9 @@ export class AudioDeviceManager {
       }
       if (this.shouldShowTciDevice()) {
         deduped.unshift(this.createTciDevice('output'));
+      }
+      if (this.shouldShowRcForbDevice()) {
+        deduped.unshift(this.createRcForbDevice('output'));
       }
     }
 
@@ -1000,6 +1014,36 @@ export class AudioDeviceManager {
     };
   }
 
+  private shouldShowRcForbDevice(): boolean {
+    const configManager = ConfigManager.getInstance();
+    const radioConfig = configManager.getRadioConfig();
+
+    if (radioConfig.type !== 'rcforb') {
+      return false;
+    }
+
+    if (this.rcforbConnectedCallback) {
+      return this.rcforbConnectedCallback();
+    }
+
+    return true;
+  }
+
+  private createRcForbDevice(type: 'input' | 'output'): AudioDevice {
+    // RCForb V7 audio is Speex narrowband: 8 kHz mono.
+    return {
+      id: `rcforb-${type}`,
+      name: 'RCForb',
+      isDefault: false,
+      channels: 1,
+      sampleRate: 8000,
+      sampleRates: [8000],
+      type,
+      availability: 'available',
+      isActiveByTx5dr: false,
+    };
+  }
+
   private normalizeSampleRates(sampleRates: unknown): number[] {
     if (!Array.isArray(sampleRates)) {
       return [];
@@ -1197,7 +1241,7 @@ export class AudioDeviceManager {
         configuredHardwareId: configuredHardwareId ?? configuredDevice.hardwareId ?? null,
         configuredDevice,
         effectiveDevice: configuredDevice,
-        status: configuredDevice.id.startsWith('openwebrx-') || configuredDevice.id.startsWith('icom-wlan-') || configuredDevice.id.startsWith('tci-')
+        status: configuredDevice.id.startsWith('openwebrx-') || configuredDevice.id.startsWith('icom-wlan-') || configuredDevice.id.startsWith('tci-') || configuredDevice.id.startsWith('rcforb-')
           ? 'virtual-selected'
           : 'selected',
         reason: null,
@@ -1229,6 +1273,20 @@ export class AudioDeviceManager {
         effectiveDevice: virtualDevice,
         status: 'virtual-selected',
         reason: 'tci-radio-audio',
+      };
+    }
+
+    if (configuredDeviceName === 'RCForb' && radioType === 'rcforb') {
+      const virtualDevice = this.createRcForbDevice(direction);
+      return {
+        configuredDeviceName,
+        configuredRouteKey: null,
+        configuredDeviceId: configuredDeviceId ?? virtualDevice.id,
+        configuredHardwareId,
+        configuredDevice: virtualDevice,
+        effectiveDevice: virtualDevice,
+        status: 'virtual-selected',
+        reason: 'rcforb-radio-audio',
       };
     }
 
@@ -1356,6 +1414,10 @@ export class AudioDeviceManager {
       return 'tci-input';
     }
 
+    if (deviceName === 'RCForb') {
+      return 'rcforb-input';
+    }
+
     const device = await this.getInputDeviceByName(deviceName);
     if (device) {
       if (device.availability === 'cached' && !device.isActiveByTx5dr) {
@@ -1396,6 +1458,10 @@ export class AudioDeviceManager {
 
     if (deviceName === 'TCI Audio') {
       return 'tci-output';
+    }
+
+    if (deviceName === 'RCForb') {
+      return 'rcforb-output';
     }
 
     const device = await this.getOutputDeviceByName(deviceName);

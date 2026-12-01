@@ -521,6 +521,15 @@ export class RcForbConnection extends EventEmitter<IRadioConnectionEvents> imple
   }
 
   /**
+   * Whether the audio channel (session + lease source) is up. The Host's audio
+   * adapter reports readiness through this instead of `isTxAudioReady()`, which
+   * would recurse back into the adapter.
+   */
+  isAudioChannelConnected(): boolean {
+    return this.audio?.isConnected() === true;
+  }
+
+  /**
    * Send one block of 8 kHz mono Float32 transmit audio: encodes contiguous
    * 160-sample frames on the vendored wasm and flushes them as a single
    * type=2 audio packet (mirroring TcpClientV7.SendAudioPacket). Call only

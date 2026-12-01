@@ -76,9 +76,11 @@ and never start a transmission.
   emitted.
 - Without a connected audio channel there is no lease source, so transmit fails
   closed with `radio:error.rcforbMissingAudioDevice`.
-- Transmit also requires a ready TX audio output. `setTxAudioAdapter()` is set by
-  the Host once an RCForb transmit adapter exists (P2); until then `setPTT(true)`
-  fails closed for the same reason, so a key-up can never produce a bare carrier.
+- Transmit also requires a ready TX audio output. `setTxAudioAdapter()` is called
+  by the engine's `rcforbAudioAdapter` resource once the connection is healthy;
+  when the adapter is missing (profile not rcforb, adapter failed to start, or
+  the connection is gone) `setPTT(true)` fails closed for the same reason, so a
+  key-up can never produce a bare carrier.
   `getConnectionInfo().diagnostics.audio.txAudioReady` exposes the state.
 - Transmit-level failures (`PTT_ACTIVATION_FAILED`, `TX_NOT_PERMITTED`,
   `TX_INTERRUPTED`) are kept off the connection-health path in
@@ -104,6 +106,33 @@ truncation; correlation against the server's own NSpeex wrapper
 libspeex vs NSpeex implementation difference, not an encoding difference);
 synced packets correlate 0.93-0.97. The earlier `decoded_nspeex.raw` reference
 is obsolete.
+
+## Host audio wiring (RX and TX)
+
+`RcForbAudioAdapter` (`packages/server/src/audio/RcForbAudioAdapter.ts`) is the
+Host-side bridge, modelled on `IcomWlanAudioAdapter` / `TciAudioAdapter`:
+
+- RX: it subscribes to the connection's `audioFrame` and re-emits `audioData`.
+  `AudioStreamManager` ingests those frames with source kind `rcforb` and
+  resamples 8 kHz to the internal processing rate (12 kHz) into the RX ring
+  buffer, spectrum and decode chain — the same path every virtual radio audio
+  source uses.
+- The adapter is created by the `rcforbAudioAdapter` engine resource
+  (`EngineLifecycle`) when the active profile's radio type is `rcforb` and the
+  connection is healthy. The resource registers it with
+  `AudioStreamManager.setRcForbAudioAdapter()` and with
+  `RcForbConnection.setTxAudioAdapter()`, which is what opens the PTT gate; the
+  resource's stop path clears both.
+- The profile uses the virtual audio devices named `RCForb` (ids
+  `rcforb-input` / `rcforb-output`, 8 kHz mono), exposed by
+  `AudioDeviceManager` exactly like `ICOM WLAN` and `TCI Audio`. Profiles
+  without explicit device names default to the virtual device on creation and
+  activation; an explicit user choice is never overwritten.
+- TX: the audio pipeline resamples playback once to 8 kHz and chunks it at 800
+  samples (5 Speex frames, ~100 ms, one type=2 packet). The adapter accumulates
+  short writes (voice writes 10 ms chunks) and emits only whole 800-sample
+  packets, because `sendTxAudio()` sends exactly one packet per call and the
+  protocol requires payloads of 20..2047 bytes.
 
 ## Transmit audio (experimental)
 

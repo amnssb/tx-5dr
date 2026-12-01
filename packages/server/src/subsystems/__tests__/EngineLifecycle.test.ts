@@ -20,6 +20,12 @@ function createLifecycle(
     isConnected: vi.fn(() => true),
     applyConfig: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    getRcForbConnection: vi.fn(() => null as unknown),
+  };
+  const audioStreamManager = {
+    setIcomWlanAudioAdapter: vi.fn(),
+    setTciAudioAdapter: vi.fn(),
+    setRcForbAudioAdapter: vi.fn(),
   };
   const voiceSessionManager = {
     start: vi.fn(),
@@ -65,7 +71,7 @@ function createLifecycle(
     resourceManager: resourceManager as any,
     slotClock: {} as any,
     slotScheduler: {} as any,
-    audioStreamManager: {} as any,
+    audioStreamManager: audioStreamManager as any,
     radioManager: radioManager as any,
     spectrumScheduler: {} as any,
     decodeQueue: decodeQueue as any,
@@ -97,6 +103,7 @@ function createLifecycle(
     resourceManager,
     decodeQueue,
     radioManager,
+    audioStreamManager,
     physicalTxCoordinator,
     setPTT,
     audioSidecar,
@@ -122,6 +129,7 @@ describe('EngineLifecycle', () => {
     expect(resourceManager.register.mock.calls.map(([config]) => config.name)).toEqual([
       'icomWlanAudioAdapter',
       'tciAudioAdapter',
+      'rcforbAudioAdapter',
       'openwebrxAudioAdapter',
       'decodeWorkerPool',
       'clock',
@@ -129,6 +137,35 @@ describe('EngineLifecycle', () => {
       'spectrumScheduler',
       'operatorManager',
     ]);
+  });
+
+  it('wires the RCForb audio adapter into the connection for rcforb profiles', async () => {
+    const { lifecycle, resourceManager, radioManager, audioStreamManager } = createLifecycle('FT8');
+    const connection = {
+      isHealthy: vi.fn(() => true),
+      isAudioChannelConnected: vi.fn(() => true),
+      setTxAudioAdapter: vi.fn(),
+      on: vi.fn(),
+      off: vi.fn(),
+    };
+    radioManager.getRcForbConnection.mockReturnValue(connection);
+    (ConfigManager.getInstance() as unknown as { getRadioConfig: ReturnType<typeof vi.fn> })
+      .getRadioConfig.mockReturnValue({ type: 'rcforb' });
+
+    await lifecycle.rebuildResourcePlan();
+    const resource = resourceManager.register.mock.calls
+      .map(([config]) => config)
+      .find((config) => config.name === 'rcforbAudioAdapter');
+    expect(resource).toBeDefined();
+
+    await resource!.start();
+    expect(audioStreamManager.setRcForbAudioAdapter).toHaveBeenCalledOnce();
+    // The connection's TX gate is satisfied by this adapter registration.
+    expect(connection.setTxAudioAdapter).toHaveBeenCalledOnce();
+
+    await resource!.stop();
+    expect(audioStreamManager.setRcForbAudioAdapter).toHaveBeenLastCalledWith(null);
+    expect(connection.setTxAudioAdapter).toHaveBeenLastCalledWith(null);
   });
 
   it('reuses the same rebuild path when switching to the voice resource plan', async () => {
@@ -140,7 +177,7 @@ describe('EngineLifecycle', () => {
 
     expect(resourceManager.stopAll).toHaveBeenCalledTimes(2);
     expect(resourceManager.clear).toHaveBeenCalledTimes(2);
-    const firstPlanCount = 8;
+    const firstPlanCount = 9;
     const secondPlanNames = resourceManager.register.mock.calls
       .slice(firstPlanCount)
       .map(([config]) => config.name);
@@ -148,6 +185,7 @@ describe('EngineLifecycle', () => {
     expect(secondPlanNames).toEqual([
       'icomWlanAudioAdapter',
       'tciAudioAdapter',
+      'rcforbAudioAdapter',
       'openwebrxAudioAdapter',
       'spectrumScheduler',
       'voiceSessionManager',
@@ -199,6 +237,7 @@ describe('EngineLifecycle', () => {
     expect(names).toEqual([
       'icomWlanAudioAdapter',
       'tciAudioAdapter',
+      'rcforbAudioAdapter',
       'openwebrxAudioAdapter',
       'spectrumScheduler',
       'voiceSessionManager',
@@ -214,6 +253,7 @@ describe('EngineLifecycle', () => {
     expect(names).toEqual([
       'icomWlanAudioAdapter',
       'tciAudioAdapter',
+      'rcforbAudioAdapter',
       'openwebrxAudioAdapter',
       'spectrumScheduler',
     ]);
@@ -228,14 +268,14 @@ describe('EngineLifecycle', () => {
     const sstv = createLifecycle('SSTV');
     await sstv.lifecycle.rebuildResourcePlan();
     expect(sstv.resourceManager.register.mock.calls.map(([config]) => config.name)).toEqual([
-      'icomWlanAudioAdapter', 'tciAudioAdapter', 'openwebrxAudioAdapter',
+      'icomWlanAudioAdapter', 'tciAudioAdapter', 'rcforbAudioAdapter', 'openwebrxAudioAdapter',
       'spectrumScheduler', 'imageRadioService', 'voiceSessionManager',
     ]);
 
     const fax = createLifecycle('FAX');
     await fax.lifecycle.rebuildResourcePlan();
     expect(fax.resourceManager.register.mock.calls.map(([config]) => config.name)).toEqual([
-      'icomWlanAudioAdapter', 'tciAudioAdapter', 'openwebrxAudioAdapter',
+      'icomWlanAudioAdapter', 'tciAudioAdapter', 'rcforbAudioAdapter', 'openwebrxAudioAdapter',
       'spectrumScheduler', 'imageRadioService',
     ]);
   });
