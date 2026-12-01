@@ -10,7 +10,7 @@
  */
 
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { SpeexDecoder, SpeexEncoder } from '@caitun/speex';
@@ -148,7 +148,9 @@ async function getPacketModule(): Promise<PacketModule | null> {
       const require = createRequire(import.meta.url);
       const gluePath = require.resolve('./rcforb-speex-wasm/speex-rcforb.js');
       const binary = await readFile(join(dirname(gluePath), 'speex-rcforb.wasm'));
-      const module = (await import(gluePath)) as unknown as {
+      // ESM `import()` needs a file:// URL; a raw Windows path ("D:\...")
+      // throws ERR_UNSUPPORTED_ESM_URL_SCHEME under tsx and in production.
+      const module = (await import(pathToFileURL(gluePath).href)) as unknown as {
         default: SpeexModuleFactory;
       };
       const mod = (await module.default({
